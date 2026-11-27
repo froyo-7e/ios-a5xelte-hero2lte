@@ -2,10 +2,10 @@ diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
 index d3348e7..9a1b4c2 100644
 --- a/bsd/dev/herolte_gpu.c
 +++ b/bsd/dev/herolte_gpu.c
-@@ -2498,6 +2498,75 @@ ha_dev_make(void)
-if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-audio") == NULL) {
-printf("HEROLTE AUDIO: no /dev/hakios-audio\n");
-}
+@@ -2498,4 +2498,79 @@ ha_dev_make(void)
+ if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-audio") == NULL) {
+     printf("HEROLTE AUDIO: no /dev/hakios-audio\n");
+ }
 }
 +
 +#define HM_RATE 48000u
@@ -15,80 +15,80 @@ printf("HEROLTE AUDIO: no /dev/hakios-audio\n");
 +static int
 +hm_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 +{
-+hm_open = true;
-+hm_last_tick = mach_absolute_time();
-+printf("HEROLTE AUDIO: /dev/hakios-mic opened\n");
-+return 0;
++    hm_open = true;
++    hm_last_tick = mach_absolute_time();
++    printf("HEROLTE AUDIO: /dev/hakios-mic opened\n");
++    return 0;
 +}
 +
 +static int
 +hm_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 +{
-+hm_open = false;
-+printf("HEROLTE AUDIO: /dev/hakios-mic closed\n");
-+return 0;
++    hm_open = false;
++    printf("HEROLTE AUDIO: /dev/hakios-mic closed\n");
++    return 0;
 +}
 +
 +static int
 +hm_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 +{
-+int16_t chunk[256];
-+uint64_t now = mach_absolute_time();
-+uint64_t elapsed = now >= hm_last_tick ? (now - hm_last_tick) : 0;
-+uint32_t due = (uint32_t)(elapsed * HM_RATE / 26000000u);
++    int16_t chunk[256];
++    uint64_t now = mach_absolute_time();
++    uint64_t elapsed = now >= hm_last_tick ? (now - hm_last_tick) : 0;
++    uint32_t due = (uint32_t)(elapsed * HM_RATE / 26000000u);
 +
-+if (due > 4096u) {
-+due = 4096u;
-+}
-+hm_last_tick += (uint64_t)due * 26000000u / HM_RATE;
-+if (hm_last_tick > now) {
-+hm_last_tick = now;
-+}
++    if (due > 4096u) {
++        due = 4096u;
++    }
++    hm_last_tick += (uint64_t)due * 26000000u / HM_RATE;
++    if (hm_last_tick > now) {
++        hm_last_tick = now;
++    }
 +
-+user_ssize_t avail = (user_ssize_t)due * 2;
-+user_ssize_t want = uio_resid(uio);
-+if (want > avail) {
-+want = avail;
-+}
-+want &= ~(user_ssize_t)1;
-+if (want <= 0) {
-+return 0;
-+}
++    user_ssize_t avail = (user_ssize_t)due * 2;
++    user_ssize_t want = uio_resid(uio);
++    if (want > avail) {
++        want = avail;
++    }
++    want &= ~(user_ssize_t)1;
++    if (want <= 0) {
++        return 0;
++    }
 +
-+memset(chunk, 0, sizeof(chunk));
-+int error = 0;
-+while (want > 0) {
-+int step = want > (user_ssize_t)sizeof(chunk) ? (int)sizeof(chunk) : (int)want;
-+error = uiomove((caddr_t)chunk, step, uio);
-+if (error) {
-+break;
-+}
-+want -= step;
-+}
-+return error;
++    memset(chunk, 0, sizeof(chunk));
++    int error = 0;
++    while (want > 0) {
++        int step = want > (user_ssize_t)sizeof(chunk) ? (int)sizeof(chunk) : (int)want;
++        error = uiomove((caddr_t)chunk, step, uio);
++        if (error) {
++            break;
++        }
++        want -= step;
++    }
++    return error;
 +}
 +
 +static const struct cdevsw hm_cdevsw = {
-+.d_open = hm_dev_open, .d_close = hm_dev_close, .d_read = hm_dev_read, .d_write = eno_rdwrt,
-+.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
-+.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++    .d_open = hm_dev_open, .d_close = hm_dev_close, .d_read = hm_dev_read, .d_write = eno_rdwrt,
++    .d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++    .d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
 +};
 +
 +static void
 +hm_dev_make(void)
 +{
-+int major = cdevsw_add(-1, &hm_cdevsw);
-+if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic") == NULL) {
-+printf("HEROLTE AUDIO: no /dev/hakios-mic\n");
++    int major = cdevsw_add(-1, &hm_cdevsw);
++    if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-mic") == NULL) {
++        printf("HEROLTE AUDIO: no /dev/hakios-mic\n");
++    }
 +}
-+}
-
++
 /* The I2S block is the codec's slave (CBM_CFM); its FIFO filled by hand for now. A sine at 440 Hz. */
 static void
-@@ -2618,6 +2687,7 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
+@@ -2618,5 +2697,6 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
 {
-if ((int)(uintptr_t)arg == 3) {
-ha_dev_make();
-+hm_dev_make();
-}
-hg_msleep(20000);
+ if ((int)(uintptr_t)arg == 3) {
+     ha_dev_make();
++        hm_dev_make();
+ }
+ hg_msleep(20000);
