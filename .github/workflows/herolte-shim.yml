@@ -1,0 +1,18 @@
+﻿name: herolte-shim
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'shim/herolte/**'
+      - '.github/workflows/herolte-shim.yml'
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+      - run: sh shim/herolte/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: herolte-shim
+          path: shim/herolte/out/xnu_boot.Image
