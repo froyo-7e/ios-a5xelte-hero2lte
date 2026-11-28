@@ -80,5 +80,6 @@ index d3348e7..9a1b4c2 100644
 +    }
 +}
 +
-@@ -2618,0 +2697,1 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
+@@ -2618,0 +2697,2 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
++        static void hm_dev_make(void);
 +        hm_dev_make();
