@@ -85,7 +85,7 @@ index d3348e7..9a1b4c2 100644
 +
  /* The I2S block is the codec's slave (CBM_CFM); its FIFO filled by hand for now. A sine at 440 Hz. */
  static void
-@@ -2618,5 +2697,6 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
+@@ -2618,6 +2697,6 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
  {
  if ((int)(uintptr_t)arg == 3) {
      ha_dev_make();
