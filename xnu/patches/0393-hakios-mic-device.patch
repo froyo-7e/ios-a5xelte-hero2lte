@@ -2,7 +2,7 @@ diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
 index d3348e7..9a1b4c2 100644
 --- a/bsd/dev/herolte_gpu.c
 +++ b/bsd/dev/herolte_gpu.c
-@@ -2498,4 +2498,79 @@ ha_dev_make(void)
+@@ -2498,4 +2498,80 @@ ha_dev_make(void)
  if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-audio") == NULL) {
      printf("HEROLTE AUDIO: no /dev/hakios-audio\n");
  }
@@ -83,9 +83,7 @@ index d3348e7..9a1b4c2 100644
 +    }
 +}
 +
- /* The I2S block is the codec's slave (CBM_CFM); its FIFO filled by hand for now. A sine at 440 Hz. */
- static void
-@@ -2618,6 +2697,6 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
+@@ -2618,5 +2697,6 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
  {
  if ((int)(uintptr_t)arg == 3) {
      ha_dev_make();
