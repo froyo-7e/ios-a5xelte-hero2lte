@@ -79,10 +79,5 @@ index d3348e7..9a1b4c2 100644
 +    }
 +}
 +
-@@ -2618,5 +2697,6 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
- {
- if ((int)(uintptr_t)arg == 3) {
-     ha_dev_make();
+@@ -2618,0 +2697,1 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
 +        hm_dev_make();
- }
- hg_msleep(20000);
