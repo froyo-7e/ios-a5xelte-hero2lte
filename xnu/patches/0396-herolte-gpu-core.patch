@@ -1,0 +1,123 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 8575a31..ef7329c 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -93,13 +93,22 @@ hg_msleep(unsigned ms)
+static uint32_t hg_sleep_us = 50;
+static bool hg_run_nap;         /* set by herolte_gpu_submit() and (0334) the present path: holding only hg_mtx */
+static uint32_t hg_sleep_present = 1;   /* (0334) herogpu_sleep_present=0: the frame's scaling job spins as before */
++/*
++ * (0396) How long recent jobs took, us, by kind: [js] a client's, [2 + js] the present path's. A napping wait sleeps
++ * once through half of the shorter of the last one and the average (1/8 weight), then naps hg_sleep_us as before:
++ * a 1 ms job wakes ~10 times instead of ~20. Boot-arg herogpu_nap_guess=0: naps only, as 0333.
++ */
++static uint32_t hg_job_avg_us[4], hg_job_last_us[4];
++static uint32_t hg_nap_guess = 1;
++static bool hg_nap_guess_read;
+
+static void
+hg_usleep(unsigned us)
+{
+uint64_t deadline;
+clock_interval_to_deadline(us, NSEC_PER_USEC, &deadline);
+-(void)assert_wait_deadline(&hg_sleep, THREAD_UNINT, deadline);
++/* (0396) a GPU job's wait is on the frame's path: no timer coalescing on top of the deadline */
++(void)assert_wait_deadline_with_leeway(&hg_sleep, THREAD_UNINT, TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
+thread_block(THREAD_CONTINUE_NULL);
+}
+
+@@ -792,6 +801,17 @@ hg_run(unsigned js, const char *what)
+uint32_t jirq = 0, mirq = 0, girq = 0;
+/* (0333) only a client's job (herolte_gpu_submit: an IOKit call, where blocking is allowed) is waited for asleep */
+unsigned nap = (hg_run_nap && hg_sleep_us >= 10 && hg_sleep_us <= 5000) ? hg_sleep_us : 0;
++if (!hg_nap_guess_read) {
++hg_nap_guess_read = true;
++PE_parse_boot_argn("herogpu_nap_guess", &hg_nap_guess, sizeof(hg_nap_guess));
++}
++/*
++ * (0396) A napping wait is bounded by the clock: a nap that overslept still counted as nap us, so the ~200 ms
++ * bound stretched several times over, and a stuck job held hg_mtx (and every client and frame) that long.
++ */
++unsigned kind = (js & 1u) + (hg_job_cpu ? 2u : 0u);
++uint64_t wait_start = mach_absolute_time();
++bool guessed = !hg_nap_guess;
+for (unsigned i = 0; i < 20000; i++) {
+jirq = hg_rd(hg_gpu, JOB_IRQ_RAWSTAT);
+mirq = hg_rd(hg_gpu, MMU_IRQ_RAWSTAT);
+@@ -800,8 +820,21 @@ hg_run(unsigned js, const char *what)
+break;
+}
+if (nap && i >= 4) {
++uint64_t waited = hg_us_since(wait_start);
++if (waited >= 200000) {
++break;
++}
++if (!guessed) {
++guessed = true;
++uint64_t last = hg_job_last_us[kind], avg = hg_job_avg_us[kind];
++uint64_t half = (last < avg ? last : avg) / 2;
++if (half > waited + 2u * nap) {
++uint64_t more = half - waited;
++hg_usleep(more > 4000 ? 4000u : (unsigned)more);
++continue;
++}
++}
+hg_usleep(nap);
+-i += nap / 10 - 1;      /* the same ~200 ms bound as the spinning loop */
+} else {
+delay(10);
+}
+@@ -809,6 +842,12 @@ hg_run(unsigned js, const char *what)
+volatile uint32_t *hdr = (volatile uint32_t *)(hg_job_cpu ? hg_job_cpu : hg_mem + HG_DATA_OFF);
+bool ok = (jirq & (1u << js)) && !(jirq & (1u << (js + 16))) && !mirq && !(girq & 0x81);
+hg_last_js_status = hg_rd(hg_gpu, slot + 0x24);
++if (ok && nap) {
++uint64_t took = hg_us_since(wait_start);
++uint32_t t = took > 200000 ? 200000u : (uint32_t)took;
++hg_job_last_us[kind] = t;
++hg_job_avg_us[kind] = hg_job_avg_us[kind] ? (hg_job_avg_us[kind] * 7u + t) / 8u : t;
++}
+if (ok) {
+if (hg_read_faults && !hg_probing) {
+printf("HEROLTE GPU: jobs run again after %u read faults\n", hg_read_faults);
+@@ -2692,10 +2731,11 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+printf("HEROLTE POWER: governor on: Mongoose down after %u ms under %u%% busy, up over %u%%\n", gov_ms, gov_lo, gov_hi);
+}
+bool hot_now = false;
++uint32_t period_ms = 200;          /* (0396) the pass just slept; 1000 ms with the screen long off */
+uint64_t last_log = 0;
+int top = -1000, seen_max = -1000;
+for (;;) {
+-hg_msleep(200);
++hg_msleep(period_ms);
+uint64_t now = mach_absolute_time(), off = herolte_screen_off_at, ns = 0;
+if (off != 0 && now > off) {
+absolutetime_to_nanoseconds(now - off, &ns);
+@@ -2752,13 +2792,13 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+gov_min = pct < gov_min ? pct : gov_min;
+gov_max = pct > gov_max ? pct : gov_max;
+if (hc.high) {
+-gov_quiet_ms = pct < gov_lo ? gov_quiet_ms + 200 : 0;
++gov_quiet_ms = pct < gov_lo ? gov_quiet_ms + period_ms : 0;
+idle_low = gov_quiet_ms >= gov_ms;
+} else {
+/* at the low rate: stay low until the cluster is busy over gov_hi */
+idle_low = pct <= gov_hi;
+gov_quiet_ms = idle_low ? gov_quiet_ms : 0;
+-gov_low_ms += 200;
++gov_low_ms += period_ms;
+}
+} else {
+idle_low = !hc.high;         /* no ticks: keep the state */
+@@ -2774,6 +2814,11 @@ hg_power_thread(__unused void *arg, __unused wait_result_t wr)
+    idle_low ? ", idle" : "", top);
+}
+}
++/*
++ * (0396) The screen off for 30 s with the cluster already down and the SoC not hot: a pass a second instead of
++ * five, so fewer wake-ups while nothing is drawn; the screen coming back is seen within a second (it was 200 ms).
++ */
++period_ms = (screen_off && ns > 30ull * NSEC_PER_SEC && !hc.high && !hot_now) ? 1000u : 200u;
+uint64_t since = 0;
+absolutetime_to_nanoseconds(now - last_log, &since);
+if (last_log == 0 || since > 60ull * NSEC_PER_SEC) {
