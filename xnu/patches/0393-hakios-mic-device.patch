@@ -2,7 +2,7 @@ diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
 index d3348e7..9a1b4c2 100644
 --- a/bsd/dev/herolte_gpu.c
 +++ b/bsd/dev/herolte_gpu.c
-@@ -3227,0 +3227,75 @@ ha_dev_make(void)
+@@ -3227,0 +3227,77 @@ ha_dev_make(void)
 +#define HM_RATE 48000u
 +static volatile bool hm_open;
 +static uint64_t hm_last_tick;
