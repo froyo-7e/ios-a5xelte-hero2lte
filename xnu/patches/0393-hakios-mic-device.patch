@@ -2,7 +2,7 @@ diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
 index d3348e7..9a1b4c2 100644
 --- a/bsd/dev/herolte_gpu.c
 +++ b/bsd/dev/herolte_gpu.c
-@@ -3224,3 +3224,80 @@ ha_dev_make(void)
+@@ -3224,3 +3224,81 @@ ha_dev_make(void)
         }
         printf("HEROLTE AUDIO: playing\n");
  }
@@ -73,6 +73,7 @@ index d3348e7..9a1b4c2 100644
 +};
 +
 +static void hm_dev_make(void);
++
 +
 +static void
 +hm_dev_make(void)
