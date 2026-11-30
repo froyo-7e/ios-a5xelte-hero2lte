@@ -1,0 +1,26 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2535,10 +2535,23 @@ ha_feed_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+ static int sleep_on;
+ uint64_t last = mach_absolute_time(), told = last, played = 0;
++uint64_t last_active = last;
++bool amp_muted = false;
+ for (;;) {
+ uint64_t now = mach_absolute_time();
+ uint32_t due = (uint32_t)((now - last) * HA_RATE / 26000000u);
+ last += (uint64_t)due * 26000000u / HA_RATE;
+ due = due > HA_FIFO_BURST ? HA_FIFO_BURST : due;/* a late wake-up is a gap, not a FIFO overrun */
+ uint32_t in = ha_ring_in, out = ha_ring_out;
++if (in != out) {
++last_active = now;
++if (amp_muted) {
++(void)ha_amp_write(0x3a, 0xf8);
++amp_muted = false;
++}
++} else if (!amp_muted && (now - last_active) > 2600000ull) {
++(void)ha_amp_write(0x3a, 0x00);
++amp_muted = true;
++}
+ ha_ring_short += (in != out && in - out < due) ? 1 : 0;
