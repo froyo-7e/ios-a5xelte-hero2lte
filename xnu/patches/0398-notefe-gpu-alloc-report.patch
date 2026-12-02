@@ -1,0 +1,75 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 6f61328..a377af3 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2330,6 +2330,29 @@ herolte_gpu_va_alloc(uint64_t bytes)
+ 	return va;
+ }
+ 
++/* Note FE (0398): how full the user GPU VA is, and its largest free run, when a buffer fails. */
++void herolte_gpu_va_report(void);
++void
++herolte_gpu_va_report(void)
++{
++	unsigned used = 0, run = 0, best = 0, tables = 0;
++	lck_mtx_lock(hg_mtx);
++	for (unsigned c = 0; c < HGU_CHUNKS; c++) {
++		if (hgu_used[c / 64] & (1ull << (c % 64))) {
++			used++;
++			run = 0;
++		} else if (++run > best) {
++			best = run;
++		}
++	}
++	for (unsigned i = 0; i < 512; i++) {
++		tables += hgu_l3_of[i] != 0;
++	}
++	lck_mtx_unlock(hg_mtx);
++	printf("HEROLTE GPU: user VA %u of %u 64K chunks used (%u MB), largest free run %u KB, L3 tables %u of %u\n",
++	    used, HGU_CHUNKS, used / 16, best * 64, tables, HGU_L3_MAX);
++}
++
+ /* Give back the VA of n pages at va (herolte_gpu_unmap does it). Called with hg_mtx held. */
+ static void
+ hgu_va_free_locked(uint64_t va, unsigned n)
+diff --git a/iokit/Kernel/arm/HeroGPU.cpp b/iokit/Kernel/arm/HeroGPU.cpp
+index 1edd5b5..359f071 100644
+--- a/iokit/Kernel/arm/HeroGPU.cpp
++++ b/iokit/Kernel/arm/HeroGPU.cpp
+@@ -43,6 +43,7 @@ extern "C" {
+ bool herolte_gpu_up(void);
+ uint32_t herolte_gpu_reg(uint32_t off);
+ uint64_t herolte_gpu_va_alloc(uint64_t bytes);
++void herolte_gpu_va_report(void);         /* Note FE 0398 */
+ bool herolte_gpu_map(uint64_t va, const uint64_t *pages, unsigned n);
+ void herolte_gpu_unmap(uint64_t va, unsigned n);
+ uint32_t herolte_gpu_submit(unsigned js, uint64_t jc, uint64_t *us);
+@@ -213,6 +214,10 @@ herogpu_bo_create(struct herogpu_bo *bo, uint64_t size)
+ 	bo->mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 	    kIODirectionInOut | kIOMemoryKernelUserShared, size, page_size);
+ 	if (bo->mem == NULL) {
++		static unsigned told;
++		if (told++ < 6) {
++			IOLog("HEROGPU: buffer of %llu KB failed at kernel memory\n", size >> 10);
++		}
+ 		return false;
+ 	}
+ 	uintptr_t k = (uintptr_t)bo->mem->getBytesNoCopy();
+@@ -230,7 +235,17 @@ herogpu_bo_create(struct herogpu_bo *bo, uint64_t size)
+ 		ok = pa[i] != 0;
+ 	}
+ 	bo->va = ok ? herolte_gpu_va_alloc(size) : 0;
++	bool va_ok = bo->va != 0;
+ 	ok = bo->va != 0 && herolte_gpu_map(bo->va, pa, bo->pages);
++	/* Note FE (0398): which step fails (boot 7: CREATE_BO of 5 MB failed, Mesa then crashed backboardd). */
++	if (!ok) {
++		static unsigned told;
++		if (told++ < 6) {
++			IOLog("HEROGPU: buffer of %llu KB failed at %s\n", size >> 10,
++			    pa == NULL ? "page list" : !va_ok ? "GPU VA" : "GPU map (L3 tables)");
++			herolte_gpu_va_report();
++		}
++	}
+ 	if (pa != NULL) {
+ 		IOFreeData(pa, bo->pages * sizeof(uint64_t));
+ 	}
