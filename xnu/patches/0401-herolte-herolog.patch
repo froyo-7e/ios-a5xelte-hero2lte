@@ -1,0 +1,114 @@
+diff --git a/bsd/dev/herolte_gl.c b/bsd/dev/herolte_gl.c
+index f5df97e..9a58632 100644
+--- a/bsd/dev/herolte_gl.c
++++ b/bsd/dev/herolte_gl.c
+@@ -43,6 +43,9 @@ uint64_t herolte_gl_dyld_flags(void);
+ #define AMFI_DYLD_OUTPUT_ALLOW_AT_PATH                  (1ull << 0)
+ #define AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS                (1ull << 1)
+ #define AMFI_DYLD_OUTPUT_ALLOW_FAILED_LIBRARY_INSERTION (1ull << 5)
++/* Note FE (0401): libsystem_trace only honors OS_ACTIVITY_DT_MODE/ACTIVITY_LOG_STDERR when this bit is set too. */
++#define NOTEFE_DYLD_OUTPUT_ALLOW_LOG_ENV                (1ull << 8)
++bool herolte_log_name(const char *name);
+ 
+ static int hgl_mode = -1;
+ static int hgl_launches;
+@@ -61,11 +64,14 @@ herolte_gl_dyld_flags(void)
+ 	for (unsigned i = 0; i < HGL_APP_PIDS; i++) {
+ 		app = app || hgl_app_pids[i] == proc_selfpid();
+ 	}
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	uint64_t log = herolte_log_name(name) ? NOTEFE_DYLD_OUTPUT_ALLOW_LOG_ENV : 0;
+ 	if (!app && (hgl_pid < 0 || proc_selfpid() != hgl_pid) && (hgl_sb_pid < 0 || proc_selfpid() != hgl_sb_pid)) {
+-		return 0;
++		return log;
+ 	}
+ 	return AMFI_DYLD_OUTPUT_ALLOW_AT_PATH | AMFI_DYLD_OUTPUT_ALLOW_PATH_VARS |
+-	       AMFI_DYLD_OUTPUT_ALLOW_FAILED_LIBRARY_INSERTION;
++	       AMFI_DYLD_OUTPUT_ALLOW_FAILED_LIBRARY_INSERTION | log;
+ }
+ 
+ /*
+@@ -122,8 +128,82 @@ herolte_noexec(const char *path)
+ 	return false;
+ }
+ 
++/*
++ * Note FE (0401, combining their 0405+0407 since 0405 alone did nothing without 0407's dyld-policy bit): boot-arg
++ * herolog=name,name (default tccd,assetsd; - for none). The named programs (matched on the file name, and on the
++ * 15-character process name for the /dev/null tee in bsd/dev/mem.c) start with OS_ACTIVITY_DT_MODE=YES and
++ * ACTIVITY_LOG_STDERR=1: libsystem_trace then also writes their os_log lines to stderr, which launchd points at
++ * /dev/null, and the tee puts them in this log as "|name| ...". It is how we'd read what tccd answers and why (iOS
++ * keeps its unified log on the phone only) -- useful for chasing things like the speaker/mic regression without
++ * needing a live device's own log tools. libsystem_trace only honors the env vars when
++ * amfi_check_dyld_policy_self() answers with the log-allow bit (herolte_gl_dyld_flags(), above), so both halves are
++ * needed together.
++ */
++static char hlog_names[192];
++static int hlog_read;
++
++static bool
++herolte_name_in(const char *list, const char *name, size_t n)
++{
++	for (const char *t = list; *t != '\0';) {
++		const char *end = strchr(t, ',');
++		size_t tl = end ? (size_t)(end - t) : strlen(t);
++		if (tl > 0 && n > 0 && (tl == n || (n >= 15 && tl > n)) && strncmp(t, name, n) == 0) {
++			return true;        /* p_comm keeps 16 characters: CalendarWidgetEx... */
++		}
++		if (!end) {
++			break;
++		}
++		t = end + 1;
++	}
++	return false;
++}
++
++bool
++herolte_log_name(const char *name)
++{
++	if (!hlog_read) {
++		hlog_read = 1;
++		if (!PE_parse_boot_argn("herolog", hlog_names, sizeof(hlog_names))) {
++			strlcpy(hlog_names, "tccd,assetsd", sizeof(hlog_names));
++		}
++		if (hlog_names[0] == '-') {
++			hlog_names[0] = '\0';
++		}
++		if (hlog_names[0] != '\0') {
++			printf("HEROLTE LOG: os_log of %s goes to this log (herolog)\n", hlog_names);
++		}
++	}
++	return name != NULL && herolte_name_in(hlog_names, name, strlen(name));
++}
++
++static int
++herolte_gl_env_base(const char *path, int pid, const char **extra, int max);
++
+ int
+ herolte_gl_env(const char *path, int pid, const char **extra, int max)
++{
++	int n = herolte_gl_env_base(path, pid, extra, max);
++	if (n < 0 || path == NULL || n >= max) {
++		return n;
++	}
++	const char *base = strrchr(path, '/');
++	base = base ? base + 1 : path;
++	if (herolte_log_name(base)) {
++		extra[n++] = "OS_ACTIVITY_DT_MODE=YES";
++		if (n < max) {
++			extra[n++] = "ACTIVITY_LOG_STDERR=1";
++		}
++		static unsigned announced;
++		if (announced++ < 40) {
++			printf("HEROLTE LOG: %s (pid %d) logs to the console\n", base, pid);
++		}
++	}
++	return n;
++}
++
++static int
++herolte_gl_env_base(const char *path, int pid, const char **extra, int max)
+ {
+ 	if (herolte_noexec(path)) {
+ 		static unsigned refused;
