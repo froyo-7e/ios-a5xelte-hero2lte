@@ -1,0 +1,44 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 8692b66..36db798 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -691,8 +691,13 @@ bsd_init(void)
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
+ 
+-#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+-	/* AMFI's MAC policy is built in (bsd/kern/sweet_amfi.c). */
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_HEROLTE)
++	/*
++	 * AMFI's MAC policy is built in (bsd/kern/sweet_amfi.c). herolte (0403): the file's own header already said
++	 * "for SWEET, A5XELTE and HEROLTE" but this call site's #if never actually included HEROLTE, so the AMFI and
++	 * Sandbox MAC policies -- and the "AMFI" dyld-policy answer herolte_gl_dyld_flags() needs for
++	 * DYLD_INSERT_LIBRARIES and os_log's OS_ACTIVITY_DT_MODE to take effect -- were never registered here at all.
++	 */
+ 	extern void sweet_amfi_policy_register(void);
+ 	sweet_amfi_policy_register();
+ #endif
+diff --git a/bsd/kern/sweet_amfi.c b/bsd/kern/sweet_amfi.c
+index 10e01a9..86e5628 100644
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -21,8 +21,12 @@
+  *
+  * Interfaces no kernel path uses on SWEET (they serve other Apple kexts)
+  * panic with a clear message instead of being NULL.
++ *
++ * herolte (0403): this file's own header already claimed HEROLTE, but the guard below never actually included it,
++ * so none of this -- the AMFI/Sandbox MAC policies, or the HEROLTE-specific dyld-policy answer further down -- was
++ * ever compiled in for a herolte build. Now it is.
+  */
+-#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_HEROLTE)
+ #include <kern/debug.h>
+ #include <kern/startup.h>
+ #include <libkern/amfi/amfi.h>
+@@ -438,4 +442,4 @@ sweet_amfi_policy_register(void)
+ 	printf("SWEET AMFI: dyld policy %s (%d)\n", error ? "NOT registered" : "registered", error);
+ #endif
+ }
+-#endif /* ARM64_BOARD_CONFIG_SWEET || ARM64_BOARD_CONFIG_A5XELTE */
++#endif /* ARM64_BOARD_CONFIG_SWEET || ARM64_BOARD_CONFIG_A5XELTE || ARM64_BOARD_CONFIG_HEROLTE */
