@@ -1,0 +1,55 @@
+diff --git a/bsd/dev/herolte_drop.c b/bsd/dev/herolte_drop.c
+index d3e8ed8..0f4f4c0 100644
+--- a/bsd/dev/herolte_drop.c
++++ b/bsd/dev/herolte_drop.c
+@@ -40,6 +40,8 @@ void herolte_drop_apply(void);
+ #define HDROP_BLOCKS    (32768u)                /* 128 MiB */
+ #define HDROP_CHUNK     (256u * HDROP_BLOCK)    /* 1 MiB read at a time */
+ #define HDROP_PREFIX    "/private/var/herolte/"
++#define HDROP_TCC_PREFIX "/private/var/mobile/Library/TCC/"       /* Note FE (0406, their 0404) */
++#define HDROP_LAUNCHD_PLIST "/System/Library/xpc/launchd.plist"   /* Note FE (0406, their 0404) */
+ #define HDROP_MAX_PATH  255u
+ 
+ struct hdrop_header {
+@@ -279,13 +281,40 @@ hdrop_install(void)
+ 		uint64_t data = off + ((sizeof(e) + e.path_len + 7) & ~7ull);
+ 		off = data + ((e.size + 7) & ~7ull);
+ 		int error;
+-		if (strncmp(path, HDROP_PREFIX, strlen(HDROP_PREFIX)) != 0 || hdrop_has_dotdot(path)) {
++		/*
++		 * Note FE (0406, their 0404): also /private/var/mobile/Library/TCC/ (files only, owned by mobile 501:501,
++		 * as tccd keeps TCC.db): a privacy database with grants that tccd does not make here on its own (e.g.
++		 * assetsd's kTCCServicePhotos -- "assetsd requires TCCPhotosService access" despite its signature already
++		 * carrying com.apple.private.tcc.allow = [kTCCServicePhotos]).
++		 */
++		bool tcc = strncmp(path, HDROP_TCC_PREFIX, strlen(HDROP_TCC_PREFIX)) == 0 && e.mode != 0 &&
++		    strchr(path + strlen(HDROP_TCC_PREFIX), '/') == NULL;
++		/*
++		 * ...and launchd's own job list (root:wheel), to take jobs out that heronoexec already refuses: launchd
++		 * retries those every ten seconds and ignores hero-run's disabled.plist on iOS 16 (disabled.migrated). A
++		 * launchd.plist made from the phone's own, with those jobs removed, takes effect from the next boot on.
++		 */
++		bool jobs = e.mode != 0 && strcmp(path, HDROP_LAUNCHD_PLIST) == 0;
++		if ((strncmp(path, HDROP_PREFIX, strlen(HDROP_PREFIX)) != 0 && !tcc && !jobs) || hdrop_has_dotdot(path)) {
+ 			error = EPERM;
+ 		} else if (e.mode == 0) {
+ 			error = hdrop_mkdir(path, 0755, ctx);
+ 			error = error == EEXIST ? 0 : error;
+ 		} else {
+ 			error = hdrop_file(&r, path, (int)e.mode, data, e.size, ctx);
++			if (!error && tcc) {
++				vnode_t vp = NULLVP;
++				error = vnode_lookup(path, 0, &vp, ctx);
++				if (!error) {
++					struct vnode_attr va;
++					VATTR_INIT(&va);
++					VATTR_SET(&va, va_uid, 501);
++					VATTR_SET(&va, va_gid, 501);
++					error = vnode_setattr(vp, &va, ctx);
++					vnode_put(vp);
++				}
++				printf("HEROLTE DROP: %s for mobile: %d\n", path, error);
++			}
+ 		}
+ 		if (error) {
+ 			failed++;
