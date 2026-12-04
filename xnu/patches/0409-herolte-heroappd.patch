@@ -1,0 +1,42 @@
+diff --git a/bsd/dev/herolte_gl.c b/bsd/dev/herolte_gl.c
+index 50d39a6..6e5414c 100644
+--- a/bsd/dev/herolte_gl.c
++++ b/bsd/dev/herolte_gl.c
+@@ -264,6 +264,37 @@ herolte_gl_env_base(const char *path, int pid, const char **extra, int max)
+ 		}
+ 		in_applications = crasher;
+ 	}
++	/*
++	 * Note FE (0409, their 0403): boot-arg heroappd=name,name (default assetsd,mediaserverd; - for none): daemons
++	 * that get libheroapp too, for their last words in this log. 0369 above already hardcodes assetsd and
++	 * MailWidgetExtens; this adds mediaserverd (abort with only "uncaught exception", no reason -- relevant to the
++	 * open speaker/mic regression) and makes the list boot-arg configurable instead of fixed. Matched on file name.
++	 */
++	if (!in_applications && path != NULL) {
++		static char appd[128];
++		static int appd_read;
++		if (!appd_read) {
++			appd_read = 1;
++			if (!PE_parse_boot_argn("heroappd", appd, sizeof(appd))) {
++				strlcpy(appd, "assetsd,mediaserverd", sizeof(appd));    /* the default: no room left on the boot line */
++			}
++			if (appd[0] == '-') {
++				appd[0] = '\0';                                        /* heroappd=- : none */
++			}
++		}
++		const char *base = strrchr(path, '/');
++		base = base ? base + 1 : path;
++		size_t n = strlen(base);
++		for (const char *t = appd; *t != '\0' && !in_applications;) {
++			const char *end = strchr(t, ',');
++			size_t tl = end ? (size_t)(end - t) : strlen(t);
++			in_applications = tl == n && n > 0 && strncmp(t, base, n) == 0;
++			if (!end) {
++				break;
++			}
++			t = end + 1;
++		}
++	}
+ 	if (in_applications && max >= 1) {
+ 		vnode_t appvp = NULLVP;
+ 		if (vnode_lookup(HGL_APP_LIB, 0, &appvp, vfs_context_kernel()) == 0) {

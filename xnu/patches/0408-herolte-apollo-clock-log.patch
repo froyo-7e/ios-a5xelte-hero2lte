@@ -1,0 +1,40 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 5330d7e..9aaafbe 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -180,6 +180,7 @@ hg_probe(vm_offset_t pmu, const char *when)
+  */
+ /* hero2lte: APM muto, usa l'I2C standard esportato da herolte_touch.c */
+ extern bool herolte_std_pmic_read(uint8_t reg, uint8_t *value);
++extern bool herolte_apm_pmic_read(uint8_t reg, uint8_t *value);   /* herolte (0408): read-only Apollo cluster log */
+ extern bool herolte_std_pmic_write(uint8_t reg, uint8_t value);
+ 
+ static void
+@@ -2802,6 +2803,27 @@ hg_cpu_up(void)
+ 		return;     /* the APM is not up yet: the next call */
+ 	}
+ 	done = true;
++	/*
++	 * Note FE (0408, their 0401), read only: the Apollo (Cortex-A53) cluster as S-Boot left it. Nothing in this
++	 * port sets its clock. CMU_APOLLO 0x11900000 (S5E8890-sfrbase.h): APOLLO_PLL_CON0 +0x100, muxes +0x200/+0x208,
++	 * their status +0x600/+0x608, dividers +0x400..+0x420; vdd_apollo is S2MPS16 BUCK3 (0x1e control, 0x1f output).
++	 * No register is written here; it's only logged to help decide whether raising it is worth a patch.
++	 */
++	{
++		vm_offset_t apollo = ml_io_map(0x11900000u, 0x1000);
++		if (apollo) {
++			uint32_t ac = hg_rd(apollo, 0x100);
++			uint32_t am = (ac >> 16) & 0x3ff, ap = (ac >> 8) & 0x3f, as = ac & 7;
++			uint8_t b3c = 0, b3o = 0;
++			bool vr = herolte_apm_pmic_read(0x1e, &b3c) && herolte_apm_pmic_read(0x1f, &b3o);
++			printf("HEROLTE CPU: APOLLO_PLL con0 %#x: M %u P %u S %u = %u MHz, mux %#x %#x stat %#x %#x\n", ac, am, ap, as,
++			    ap ? (26u * am) / (ap << as) : 0, hg_rd(apollo, 0x200), hg_rd(apollo, 0x208), hg_rd(apollo, 0x600), hg_rd(apollo, 0x608));
++			for (uint32_t off = 0x400; off <= 0x420; off += 4) {
++				printf("HEROLTE CPU: apollo div %#x = %#x\n", off, hg_rd(apollo, off));
++			}
++			printf("HEROLTE CPU: vdd_apollo BUCK3 ctrl %#x out %#x (%s; mV = 300 + 6.25 * out)\n", b3c, b3o, vr ? "read" : "not read");
++		}
++	}
+ 	/* the bootloader's numbers, for hc_go_low() */
+ 	hc.top = top;
+ 	hc.mngs = mngs;
