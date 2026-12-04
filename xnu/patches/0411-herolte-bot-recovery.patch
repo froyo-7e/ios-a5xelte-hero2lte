@@ -1,0 +1,46 @@
+diff --git a/bsd/dev/herolte_gl.c b/bsd/dev/herolte_gl.c
+index 6e5414c..71c093c 100644
+--- a/bsd/dev/herolte_gl.c
++++ b/bsd/dev/herolte_gl.c
+@@ -457,6 +457,11 @@ notefe_hid_sysctl SYSCTL_HANDLER_ARGS
+ 		sweet_hid_key(a, b);
+ 		return 0;
+ 	}
++	if (cmd[0] == 'r' && notefe_parse_int(&p, &a) && a >= 0 && a <= 600) {
++		extern void herolte_twrp_soon(unsigned seconds);   /* herolte (0411, Note FE 0416): back to TWRP when the bot is done */
++		herolte_twrp_soon((unsigned)a);
++		return 0;
++	}
+ 	return EINVAL;
+ }
+ 
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 9aaafbe..52ccf2d 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -4264,6 +4264,25 @@ hg_thread_go(thread_continue_t fn, void *arg, const char *name)
+ 	}
+ }
+ 
++/*
++ * herolte (0411, Note FE 0416): the bot ends its run with "r SECONDS" on kern.notefe_hid (herolte_gl.c): recovery
++ * that much later (plus hg_twrp_thread's own 12 s last-flush wait), instead of waiting out the herotwrp timer or
++ * needing someone at the buttons. Once only; reuses hg_twrp_thread (and hg_thread_go, for the named thread) rather
++ * than starting a second, differently-named recovery path.
++ */
++void herolte_twrp_soon(unsigned seconds);
++void
++herolte_twrp_soon(unsigned seconds)
++{
++	static int started;
++	if (started) {
++		return;
++	}
++	started = 1;
++	printf("HEROLTE: bot asked for recovery in %u s\n", seconds + 12);
++	hg_thread_go(hg_twrp_thread, (void *)(uintptr_t)seconds, "herolte-twrp");
++}
++
+ void
+ herolte_gpu_probe(void)
+ {

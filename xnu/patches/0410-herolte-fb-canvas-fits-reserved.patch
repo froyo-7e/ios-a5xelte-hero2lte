@@ -1,0 +1,25 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index f28417c..0818f69 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -269,6 +269,20 @@ AppleCLCD::start(IOService *provider)
+ 			fLogicalW = lw;
+ 			fLogicalH = lh;
+ 		}
++		/*
++		 * herolte (0410, adapted from Note FE's 0414): the scaled default surface lives at 0xa0000000, and our own
++		 * tools/herolte-adt-ram-banks.py only leaves 8 MiB there before TIMA at 0xa0800000 -- not Note FE's 16 MiB
++		 * (a different board's RAM-bank layout). sweetfb_lw/sweetfb_lh above can be pushed up to the full panel
++		 * (1440x2560, ~14 MiB here), which would write past the reservation into TIMA's own memory. Fall back to
++		 * the default 2/3 scale (960x1706, ~6.25 MiB, already comfortably inside 8 MiB) if the requested canvas
++		 * does not fit.
++		 */
++		if ((uint64_t)((fLogicalW * 4 + 63) & ~63u) * fLogicalH > (8ull << 20)) {
++			IOLog("HEROLTE FB: canvas %ux%u does not fit the 8 MiB at 0xa0000000: %ux%u instead\n", fLogicalW, fLogicalH,
++			    fWidth * 2 / 3, fHeight * 2 / 3);
++			fLogicalW = fWidth * 2 / 3;
++			fLogicalH = fHeight * 2 / 3;
++		}
+ 		/* sweetfb_gpu=1: full-screen frames go through the Mali instead
+ 		 * (herolte_gpu.c), bilinear; scaledCopy() stays the fallback. */
+ 		int gpu = 0;
