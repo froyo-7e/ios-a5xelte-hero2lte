@@ -1,0 +1,43 @@
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+index 407a18b..6c93e5c 100644
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -97,6 +97,9 @@
+ #include <sys/codesign.h>
+ #include <sys/kernel_types.h>
+ #include <sys/ubc.h>
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#include <sys/ubc_internal.h>     /* herolte (0407, Note FE 0408): struct cs_blob for the csops log */
++#endif
+ #include <kern/kalloc.h>
+ #include <kern/smr_hash.h>
+ #include <kern/task.h>
+@@ -3575,6 +3578,28 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
+ 		break;
+ 	}
+ out:
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	/*
++	 * herolte (0407, Note FE 0408): what the code-signing queries of the boot-arg herolog programs (tccd: SecTask
++	 * and xpc_copy_entitlement_for_token use CS_OPS_STATUS 0, CS_OPS_IDENTITY 11, CS_OPS_DER_ENTITLEMENTS_BLOB 16)
++	 * get back about other processes: assetsd's "requires TCCPhotosService access" is tccd saying no to an
++	 * entitled client, so seeing what tccd itself asked and was told here is the other half of 0401's herolog.
++	 */
++	{
++		extern bool herolte_log_name(const char *name);
++		char me[32];
++		proc_selfname(me, sizeof(me));
++		if (herolte_log_name(me) && pt != current_proc()) {
++			static unsigned logged;
++			if (logged++ < 400) {
++				struct cs_blob *b = csproc_get_blob(pt);
++				printf("HEROLTE CSOPS: %s asks op %d about %s[%d]: error %d, csflags %#x, blob %s, der %s, platform %d\n",
++				    me, ops, proc_best_name(pt), upid, error, proc_getcsflags(pt), b ? "yes" : "no",
++				    b ? (b->csb_der_entitlements_blob ? "yes" : "no") : "-", b ? b->csb_platform_binary : -1);
++			}
++		}
++	}
++#endif
+ 	proc_rele(pt);
+ 	return error;
+ }
