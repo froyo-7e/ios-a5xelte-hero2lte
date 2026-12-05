@@ -84,6 +84,17 @@ def build(canvas=(FB_WIDTH, FB_HEIGHT), dram=(DRAM_BASE, DRAM_SIZE), scale=3):
         set_prop(product, 'artwork-scale-factor', mkadt.u32(2))
         set_prop(child(root, 'buttons'), 'home-button-type', mkadt.u32(1))
         canvas = (750, 1334)
+    if scale == 5:
+        # --iphone5s: 320x568 points at @2x (640x1136), the smallest recognized Retina subtype UIKit
+        # knows (home button type 1, like iPhone 8) -- 27% fewer pixels than --iphone8 (750x1334), for
+        # the most GPU headroom this codebase's UIKit will draw without the red rdar:45025538 bar.
+        # Boot args: sweetfb_scale=1 sweetfb_lw=640 sweetfb_lh=1136 sweetfb_gpu=1.
+        set_prop(child(root, 'chosen'), 'display-scale', mkadt.u32(2))
+        product = child(root, 'product')
+        set_prop(product, 'artwork-device-subtype', mkadt.u32(1136))
+        set_prop(product, 'artwork-scale-factor', mkadt.u32(2))
+        set_prop(child(root, 'buttons'), 'home-button-type', mkadt.u32(1))
+        canvas = (640, 1136)
     if canvas == (1242, 2208):
         # --canvas 1242x2208: an iPhone 8 Plus screen, 414x736 points at @3x,
         # the panel's 16:9 with no bars. The kernel scales it to the panel
@@ -211,9 +222,11 @@ if __name__ == '__main__':
                         help='iPhone XR screen, 828x1792 @2x (needs research/ipsw-x/d22ap.adt)')
     parser.add_argument('--iphone8', action='store_true',
                         help='iPhone 8 screen, 750x1334 @2x, with a home button')
+    parser.add_argument('--iphone5s', action='store_true',
+                        help='iPhone 5s screen, 640x1136 @2x, with a home button -- fewest pixels, most GPU fps')
     args = parser.parse_args()
     canvas = tuple(int(v) for v in args.canvas.lower().split('x'))
     dram = (BANK2_BASE, min(args.bank2_mb << 20, BANK2_SIZE)) if args.bank2 else (DRAM_BASE, DRAM_SIZE)
-    blob = adt.serialize(build(canvas, dram, 8 if args.iphone8 else 2 if args.scale2 else 3))
+    blob = adt.serialize(build(canvas, dram, 8 if args.iphone8 else 2 if args.scale2 else 5 if args.iphone5s else 3))
     args.output.write_bytes(blob)
     print(f'{args.output}: {len(blob)} bytes')
