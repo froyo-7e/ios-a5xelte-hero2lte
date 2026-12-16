@@ -205,6 +205,31 @@ Order chosen to keep the boot stable:
    - Measure: median frame time from `tools/compare_frame_times.py` must drop
      from ~10 ms without losing frames or breaking touch/Wi-Fi.
 
+   **Status found 2026-12-16, not yet fixed on a phone: this ordering rule was
+   violated.** Patch 0391 already publishes `HakiosWaitsForGPU = true`
+   unconditionally, but `SweetFramebuffer.cpp`'s present path has no call to
+   `herolte_gpu_wait_fence()` (selector 9) anywhere — the kernel side of this
+   step was never written. `eagl.c`'s side is correct and deliberate: with
+   `HakiosWaitsForGPU` set it uses `glFenceSync` + a zero-timeout
+   `glClientWaitSync` specifically to flush Mesa's batched commands to the
+   kernel *without* waiting for the GPU (comment: "the GPU is not waited
+   for"), trusting the display driver to wait before it flips. That trust is
+   currently misplaced. It is a **dormant** bug, not an active one: the
+   default submit path (`herolte_gpu_submit()`) blocks in-kernel until the
+   job finishes before returning, and Mesa's async queue (`HERO_ASYNC=1` in
+   `gpu/mesa/herodrm.c`) defaults off, so every submit today is complete by
+   the time `frame_end()` returns regardless. The gap only opens if
+   `HERO_ASYNC=1` is ever turned on (or any other change makes submission
+   genuinely asynchronous): then nothing stops DECON/VGR0 from flipping to a
+   buffer the GPU hasn't finished writing. Do not enable `HERO_ASYNC` or any
+   other asynchronous submission path until `SweetFramebuffer.cpp`'s present
+   path actually calls `herolte_gpu_wait_fence()` on the seq recorded for the
+   surface being flipped — this needs new per-surface fence bookkeeping
+   (frame_end() must hand the kernel the seq that corresponds to the surface
+   it just flushed) plus the present-path wait itself, both register/timing
+   -sensitive and both needing a real phone boot to verify before they can be
+   trusted, per this doc's own rule above.
+
 3. **Job batching.**
    - New selector `kHeroGPUSubmitBatch`: input array of `(jc, js)` pairs,
      output one fence seq; kernel takes `hg_mtx` once and programs several
