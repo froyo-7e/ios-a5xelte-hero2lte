@@ -217,7 +217,16 @@ static struct device devices[] = {
 	{ .object = OBJECT_SPEAKER, .uid = CFSTR("Speaker"), .output = OBJECT_SPEAKER_OUTPUT, .input = OBJECT_SPEAKER_INPUT,
 	  .output_channels = HAKIOS_AUDIO_CHANNELS, .input_channels = 2 },
 	{ .object = OBJECT_HAWKING, .uid = CFSTR("Hawking"), .input = OBJECT_HAWKING_INPUT, .input_channels = 1 },
-	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("Actuator"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
+	/* 2026-12-17: tried the real device's actuator chain name (this file's own header comment,
+	 * 'd22_actuator_general') instead of the placeholder "Actuator", on the theory that mediaserverd's
+	 * Taptic Engine routing may match an exact UID rather than discovering any 1-channel output device.
+	 * Unverified: no extracted Apple device-tree/IPSW data is in this repo to confirm that string is
+	 * real (AGENTS.md keeps Apple binaries out of git), so this is a reasoned guess, not a confirmed
+	 * fix. Zero regression risk either way: AudioServicesPlaySystemSound(4095) (hero-run's haptics.probe)
+	 * already never started Actuator I/O before this change, so a wrong UID leaves that exactly
+	 * unchanged. If haptics.probe still shows no I/O after this on the next boot, revert it and get the
+	 * real name from hero-oslog's CoreHaptics error output instead of guessing again. */
+	{ .object = OBJECT_ACTUATOR, .uid = CFSTR("d22_actuator_general"), .output = OBJECT_ACTUATOR_OUTPUT, .output_channels = 1 },
 	{ .object = OBJECT_CODEC, .uid = CFSTR("Codec"), .input = OBJECT_CODEC_INPUT, .input_channels = 1 },
 };
 #define DEVICES                 (sizeof(devices) / sizeof(devices[0]))
