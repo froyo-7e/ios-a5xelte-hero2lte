@@ -230,6 +230,25 @@ Order chosen to keep the boot stable:
    -sensitive and both needing a real phone boot to verify before they can be
    trusted, per this doc's own rule above.
 
+   **Update 2026-12-18, still not phone-tested: the gap above is now closed in
+   code, gated off by default.** Patch `0413-herogpu-display-fence-wait.patch`
+   adds `herolte_gpu_mark_display_fence()` (kernel, records which seq a
+   soon-to-be-presented frame depends on) and wires `herolte_gpu_present_draw()`
+   to call the already-existing `herolte_gpu_wait_fence()` before its locked
+   section — but only when boot-arg `herogpu_waitflip=1` is passed; default is
+   0, so today's flip timing is unchanged until that's deliberately tried.
+   `herodrm.c` got the fence-selector wrappers this doc's step 1 claimed
+   already existed (`herodrm_gpu_fence()`, `herodrm_mark_display_fence()` —
+   grep had confirmed neither was ever written), and `eagl.c`'s `frame_end()`
+   now calls `herodrm_mark_display_fence(herodrm_gpu_fence())` right after its
+   existing zero-timeout flush, every frame, unconditionally (cheap: just a
+   counter store). **Still needed before `HERO_ASYNC=1` or real job batching
+   are safe to try:** a phone boot with `herogpu_waitflip=1` to confirm the
+   wait doesn't regress frame pacing or hang on the 200 ms bound, since the
+   lock-ordering here (wait_fence must run *before* `present_draw()` takes
+   `hg_mtx`, never inside it) was fixed by inspection, not by testing on
+   hardware.
+
 3. **Job batching.**
    - New selector `kHeroGPUSubmitBatch`: input array of `(jc, js)` pairs,
      output one fence seq; kernel takes `hg_mtx` once and programs several
