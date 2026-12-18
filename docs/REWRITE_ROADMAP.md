@@ -250,12 +250,52 @@ Order chosen to keep the boot stable:
    hardware.
 
 3. **Job batching.**
-   - New selector `kHeroGPUSubmitBatch`: input array of `(jc, js)` pairs,
-     output one fence seq; kernel takes `hg_mtx` once and programs several
-     job chains in the Midgard slots.
-   - Chain JS1 (tiler) → JS0 (fragment) through `JSn_HEAD_NEXT` /
-     `JSn_COMMAND_NEXT` and the descriptor `next_job` pointer, so no userland
-     round trip between the two stages.
+
+   **Update 2026-12-18: this step's own mechanism (above) was wrong, and the
+   real one is now confirmed, not guessed.** `JSn_HEAD_NEXT`/descriptor
+   `next_job` chains jobs *within one job slot only* (confirmed from Mesa's
+   own job-chain code, `src/panfrost/lib/pan_jc.h`, and its genxml register
+   spec, `src/panfrost/lib/genxml/v5.xml`'s `Job Header` struct — both pulled
+   from `github.com/mmind/mesa`, branch `24.3`, a known-good upstream mirror,
+   not guessed). It cannot bridge JS1 (tiler) to JS0 (fragment): those are
+   two separate hardware queues with their own HEAD/HEAD_NEXT registers, so
+   a `next_job` pointer written into JS1's chain is never looked at by JS0.
+
+   The real mechanism — and it's one this driver already partially uses —
+   is Mali's **global dependency scoreboard**: every job header carries a
+   16-bit `Index` (its own ID) and two 16-bit `Dependency` fields (other
+   jobs' IDs it must wait for), and these are tracked by the job manager
+   *across all three slots*, not per-slot. So the real fix for
+   `hgp_draw_locked()`'s present path (`bsd/dev/herolte_gpu.c`, currently two
+   sequential `hg_run()` calls with a full CPU wait between them) is: give
+   the tiler job (JS1) a nonzero `Index`, set the fragment job's (JS0)
+   `Dependency 1` to that same value, then kick both slots' `START` without
+   waiting between them, and only then wait for both. Confirmed exact byte
+   layout of the 32-byte Job Header (cross-checked against this file's own
+   existing `hg_job_write_value()`, which already encodes `Is64b`/`Type` at
+   byte 16 and `Index` at byte 18 exactly matching the real spec — good
+   independent confirmation the two agree):
+   - `+0x00` Exception Status (32-bit, `u32`)
+   - `+0x04` First Incomplete Task (32-bit)
+   - `+0x08` Fault Pointer (64-bit address)
+   - `+0x10` bit0 Is64b(default 1), bits1-7 Type (Write Value=2, Cache
+     Flush=3, Compute=4, Vertex=5, Tiler=7, Fragment=9), bit8 Barrier,
+     bit9 Invalidate Cache, bit11 Suppress Prefetch, bit12 Enable Texture
+     Mapper, bit14/15 Relax Dependency 1/2, bits16-31 Index (16-bit)
+   - `+0x14` bits0-15 Dependency 1, bits16-31 Dependency 2 (16-bit each)
+   - `+0x18` Next (64-bit address; same-slot chaining only, per above)
+
+   **The one real subtlety found so far, not yet resolved:** `hg_run()`
+   (lines ~874-999) does one combined kick-then-wait per call, and its kick
+   half unconditionally clears *all* job-IRQ bits
+   (`hg_wr(hg_gpu, JOB_IRQ_CLEAR, 0xffffffffu)`) before starting. Splitting
+   it into separate `hg_kick()`/`hg_wait()` halves (needed so both slots can
+   be kicked before either is waited on) means the second kick's IRQ-clear
+   could race and clobber the first job's already-raised completion bit if
+   it finished fast — this needs a real fix (clear only that slot's bit, or
+   track pending bits before clearing), not a shrug. `hg_run()` has three
+   other existing callers (`hg_job_write_value()`, the "DRAW"/"all cores"
+   paths) that must keep working unchanged through this split.
    - `gpu/mesa/herodrm.c:submit()` emits one batch per frame instead of one
      call per job; keep the existing single-submit path as fallback.
    - Core affinity `SHADER_PRESENT_LO = 0xff0f` only with 5–10 ms power-off
