@@ -397,6 +397,16 @@ static int blit_targets = 1;
 static int wait_for_frames = 1;
 static int sync_frames = 1;             /* boot-arg glsync=0 (a test): a frame's end does not push what Mesa holds back (frame_end()) */
 /*
+ * 0413: the display driver's own wait on HakiosWaitsForGPU was only ever published, never
+ * wired up (SweetFramebuffer.cpp's present path called no fence). Off by default
+ * (herogpu_waitflip boot-arg, kernel side); marking is cheap so it's done unconditionally
+ * once sync_frames has flushed Mesa's batch, so the kernel has a seq to wait for whenever
+ * that boot-arg is later turned on. Declared here, not in a shared header, because eagl.c
+ * is the only caller in this library; herodrm.c (libdrm.2.dylib) is where they're defined.
+ */
+extern uint64_t herodrm_gpu_fence(void);
+extern void herodrm_mark_display_fence(uint64_t seq);
+/*
  * EXT_shader_framebuffer_fetch -- a fragment shader reads the pixel it is about to write -- is
  * what CoreAnimation draws a number of things with where the library offers it: the shadows
  * under the home screen's labels, when they are of the kind that darkens only what is light,
@@ -1330,6 +1340,13 @@ frame_end(struct eagl *e, bool finished)
 			(void)glClientWaitSync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, 0);
 			glDeleteSync(sync);
 		}
+		/*
+		 * 0413: that flush put every submit Mesa was holding back onto the kernel's queue;
+		 * herodrm_gpu_fence() now reads the seq of the last one of those, so the display
+		 * driver's present path knows what to wait for before this surface is flipped (only
+		 * if herogpu_waitflip=1; otherwise this just records a number nobody reads yet).
+		 */
+		herodrm_mark_display_fence(herodrm_gpu_fence());
 	}
 	waited = now_us();
 	for (unsigned i = 0; i < e->image_count; i++) {

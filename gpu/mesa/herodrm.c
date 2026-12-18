@@ -51,7 +51,8 @@ kern_return_t IOConnectCallMethod(io_connect_t connection, uint32_t selector,
 
 #define EXPORT __attribute__((visibility("default")))
 
-enum { SEL_PARAM, SEL_CREATE, SEL_FREE, SEL_MAP, SEL_SUBMIT, SEL_LOG, SEL_SURFACE_BO, SEL_SYNC_BO };
+enum { SEL_PARAM, SEL_CREATE, SEL_FREE, SEL_MAP, SEL_SUBMIT, SEL_LOG, SEL_SURFACE_BO, SEL_SYNC_BO,
+       SEL_FENCE, SEL_WAIT_FENCE, SEL_MARK_DISPLAY_FENCE };
 
 #define MAX_BOS 4096
 
@@ -699,6 +700,33 @@ herodrm_bo_sync(uint32_t handle)
    uint32_t kr = conn ? call(SEL_SYNC_BO, &in, 1, NULL, 0) : 1;
    pthread_mutex_unlock(&lock);
    return kr ? fail(EINVAL) : 0;
+}
+
+/* 0413: thin wrappers around the kernel's completed-job-sequence fence (already
+ * implemented kernel-side by 0389/0390, but never wired to anything until now).
+ * herodrm_gpu_fence() reads "how many submits have completed"; herodrm_mark_display_fence()
+ * tells the kernel which of those a soon-to-be-presented frame depends on, so that
+ * herolte_gpu_present_draw() can (only if herogpu_waitflip=1) wait for it before flipping. */
+EXPORT uint64_t
+herodrm_gpu_fence(void)
+{
+   uint64_t out = 0;
+   pthread_mutex_lock(&lock);
+   if (conn)
+      call(SEL_FENCE, NULL, 0, &out, 1);
+   pthread_mutex_unlock(&lock);
+   return out;
+}
+
+EXPORT void
+herodrm_mark_display_fence(uint64_t seq)
+{
+   pthread_mutex_lock(&lock);
+   if (conn) {
+      uint64_t in = seq;
+      call(SEL_MARK_DISPLAY_FENCE, &in, 1, NULL, 0);
+   }
+   pthread_mutex_unlock(&lock);
 }
 
 EXPORT int64_t
