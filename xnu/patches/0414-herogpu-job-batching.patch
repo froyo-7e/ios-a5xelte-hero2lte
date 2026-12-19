@@ -1,0 +1,236 @@
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -999,6 +999,166 @@
+ 	return ok;
+ }
+ 
++/*
++ * (0414) Real cross-slot job batching: kick both JS1 (tiler) and JS0
++ * (fragment) before waiting on either, instead of hg_run()'s full kick+wait
++ * on one slot, then the other. Confirmed against Mesa's own job-chain code
++ * and its genxml Job Header register spec (docs/REWRITE_ROADMAP.md has the
++ * details and the source) that JSn_HEAD_NEXT/the descriptor's own next_job
++ * field only chains jobs *within one slot* -- it cannot bridge JS1 to JS0,
++ * so that's not how this works. Real cross-slot ordering is Mali's global
++ * dependency scoreboard (a job's Index plus the other job's Dependency
++ * field, tracked by the job manager across all three slots), which is
++ * exactly what Mesa's own driver already relies on for every frame it
++ * submits -- hgp_draw_locked()'s caller sets the fragment job's Dependency 1
++ * to the tiler job's Index before calling this.
++ *
++ * hg_run() itself is untouched and still does kick+wait in one call for
++ * every other caller (hg_job_write_value(), the DRAW/"all cores" paths,
++ * herolte_gpu_submit()). These two functions exist only for the new batched
++ * present path, gated by herogpu_batch (default 0); with it off,
++ * hgp_draw_locked() still calls hg_run() exactly as it always has.
++ */
++static void
++hg_kick(unsigned js, uint64_t job_va)
++{
++	uint32_t slot = JS_BASE(js);
++	/* Same busy check and log as hg_run(); same non-fatal handling: it
++	 * warns and kicks anyway, as hg_run() always has. */
++	if ((hg_rd(hg_gpu, slot + 0x24) & 0xff) == 0x08) {
++		printf("HEROLTE GPU: batched kick: slot %u busy\n", js);
++	}
++	/* AS0 setup is shared, memoized state (hg_as_ok), safe to call from
++	 * here exactly as hg_run() does; it is a no-op after the first job
++	 * run anywhere in the driver. No caller of this function depends on
++	 * the one-time setup failing cleanly (present already requires a
++	 * working AS0 well before its first frame), so unlike hg_run() this
++	 * does not have a failure return for that case. */
++	if (!hg_as_ok) {
++		uint64_t transtab = HG_TEST_PA | 0x7;
++		hg_wr(hg_gpu, AS0 + 0x00, (uint32_t)transtab);
++		hg_wr(hg_gpu, AS0 + 0x04, (uint32_t)(transtab >> 32));
++		hg_wr(hg_gpu, AS0 + 0x08, 0x888d88);
++		hg_wr(hg_gpu, AS0 + 0x0c, 0);
++		hg_wr(hg_gpu, AS0 + 0x18, 1);
++		for (unsigned i = 0; i < 10000 && (hg_rd(hg_gpu, AS0 + 0x28) & 1); i++) {
++			delay(10);
++		}
++		if (hg_rd(hg_gpu, AS0 + 0x28) & 1) {
++			printf("HEROLTE GPU: batched kick: MMU update timeout\n");
++			return;
++		}
++		hg_as_ok = true;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	hg_wr(hg_gpu, slot + 0x40, (uint32_t)job_va);
++	hg_wr(hg_gpu, slot + 0x44, (uint32_t)(job_va >> 32));
++	hg_wr(hg_gpu, slot + 0x50,
++	    hg_client_cores ? hg_rd(hg_gpu, SHADER_PRESENT_LO) : hg_affinity);
++	hg_wr(hg_gpu, slot + 0x54, 0);
++	uint32_t flush_start = (hg_run_quiet && hg_flush_mode >= 1) ? 0 : (3u << 8);
++	uint32_t flush_end = (hg_run_quiet && hg_flush_mode >= 2 && js == 1) ? 0 : (3u << 12);
++	hg_wr(hg_gpu, slot + 0x58, (8u << 16) | flush_start | flush_end);
++	hg_wr(hg_gpu, slot + 0x60, 1);
++}
++
++/*
++ * The wait half of hg_run(), split out so two slots can each be kicked
++ * (hg_kick(), above) before either is waited on. Takes job_cpu explicitly
++ * (hg_run()'s callers set the globals hg_job_va/hg_job_cpu before calling
++ * it; with two jobs in flight at once those globals can't be shared, so
++ * this takes its own job's CPU pointer as a parameter instead).
++ *
++ * The one correctness difference from hg_run()'s wait half, and the actual
++ * point of this function existing: at the end, hg_run() clears *all* job
++ * IRQ bits (JOB_IRQ_CLEAR, 0xffffffff) unconditionally. With only one job
++ * ever in flight that's fine. With two jobs kicked back-to-back it is not:
++ * the fragment job can finish *while this function is still polling for
++ * the tiler job's bit* (that's the whole point -- hardware runs it right
++ * after tiler with no CPU round trip), so a full-register clear here would
++ * clobber the fragment job's already-raised completion bit before its own
++ * wait ever gets to look at it. This clears only this slot's own done/error
++ * bits instead.
++ */
++static bool
++hg_wait_slot(unsigned js, const char *what, vm_offset_t job_cpu)
++{
++	uint32_t slot = JS_BASE(js);
++	uint32_t jirq = 0, mirq = 0, girq = 0;
++	unsigned nap = (hg_run_nap && hg_sleep_us >= 10 && hg_sleep_us <= 5000) ? hg_sleep_us : 0;
++	if (!hg_nap_guess_read) {
++		hg_nap_guess_read = true;
++		PE_parse_boot_argn("herogpu_nap_guess", &hg_nap_guess, sizeof(hg_nap_guess));
++	}
++	unsigned kind = (js & 1u) + (job_cpu ? 2u : 0u);
++	uint64_t wait_start = mach_absolute_time();
++	bool guessed = !hg_nap_guess;
++	if (hg_run_quiet && hg_irq_ready()) {
++		hg_wait_irq(js, &jirq, &mirq, &girq);
++	} else {
++		for (unsigned i = 0; i < 20000; i++) {
++			jirq = hg_rd(hg_gpu, JOB_IRQ_RAWSTAT);
++			mirq = hg_rd(hg_gpu, MMU_IRQ_RAWSTAT);
++			girq = hg_rd(hg_gpu, GPU_IRQ_RAWSTAT);
++			if ((jirq & ((1u << js) | (1u << (js + 16)))) || mirq || (girq & 0x81)) {
++				break;
++			}
++			if (nap && i >= 4) {
++				uint64_t waited = hg_us_since(wait_start);
++				if (waited >= 200000) {
++					break;
++				}
++				if (!guessed) {
++					guessed = true;
++					uint64_t last = hg_job_last_us[kind], avg = hg_job_avg_us[kind];
++					uint64_t half = (last < avg ? last : avg) / 2;
++					if (half > waited + 2u * nap) {
++						uint64_t more = half - waited;
++						hg_usleep(more > 4000 ? 4000u : (unsigned)more);
++						continue;
++					}
++				}
++				hg_usleep(nap);
++			} else {
++				delay(10);
++			}
++		}
++	}
++	volatile uint32_t *hdr = (volatile uint32_t *)(job_cpu ? job_cpu : hg_mem + HG_DATA_OFF);
++	bool ok = (jirq & (1u << js)) && !(jirq & (1u << (js + 16))) && !mirq && !(girq & 0x81);
++	hg_last_js_status = hg_rd(hg_gpu, slot + 0x24);
++	if (ok && nap) {
++		uint64_t took = hg_us_since(wait_start);
++		uint32_t t = took > 200000 ? 200000u : (uint32_t)took;
++		hg_job_last_us[kind] = t;
++		hg_job_avg_us[kind] = hg_job_avg_us[kind] ? (hg_job_avg_us[kind] * 7u + t) / 8u : t;
++	}
++	if (ok) {
++		if (hg_read_faults && !hg_probing) {
++			printf("HEROLTE GPU: jobs run again after %u read faults\n", hg_read_faults);
++		}
++		if (!hg_probing) {
++			hg_read_faults = 0;
++		}
++	}
++	if ((!ok && (hg_last_js_status & 0xff) != 0x42) || !hg_run_quiet) {
++		printf("HEROLTE GPU: %s: irq=%#x mmu=%#x gpu=%#x js_status=%#x head=%#x%08x "
++		    "as_fault=%#x@%#x exception=%#x fault=%#x:%#x gpu_fault=%#x@%#x\n", what,
++		    jirq, mirq, girq, hg_rd(hg_gpu, slot + 0x24),
++		    hg_rd(hg_gpu, slot + 0x04), hg_rd(hg_gpu, slot + 0x00),
++		    hg_rd(hg_gpu, AS0 + 0x1c), hg_rd(hg_gpu, AS0 + 0x20),
++		    hdr[0], hdr[3], hdr[2],
++		    hg_rd(hg_gpu, GPU_FAULTSTATUS), hg_rd(hg_gpu, GPU_FAULTADDR_LO));
++	}
++	/* (0414) scoped, not 0xffffffff: see the function comment above. */
++	hg_wr(hg_gpu, JOB_IRQ_CLEAR, (1u << js) | (1u << (js + 16)));
++	if (!ok) {
++		hg_wr(hg_gpu, MMU_IRQ_CLEAR, 0xffffffffu);
++		hg_recover(what);
++	}
++	return ok;
++}
++
+ static bool
+ hg_job_write_value(void)
+ {
+@@ -2229,13 +2389,59 @@
+ 	 */
+ 	hg_run_nap = hg_sleep_present != 0;
+ 	hg_affinity = hg_rd(hg_gpu, SHADER_PRESENT_LO);
+-	hg_job_va = HG_SCR_VA + S_TILER_JOB;
+-	hg_job_cpu = scr + S_TILER_JOB;
+-	bool ok = hg_run(1, "PRESENT tiler job");
+-	if (ok) {
+-		hg_job_va = HG_SCR_VA + S_FRAG_JOB;
+-		hg_job_cpu = scr + S_FRAG_JOB;
+-		ok = hg_run(0, "PRESENT fragment job");
++	/*
++	 * (0414) herogpu_batch=1 (default 0): kick JS1 (tiler) and JS0 (fragment)
++	 * before waiting on either, instead of a full hg_run() (kick+wait) on
++	 * JS1 then again on JS0 -- see hg_kick()/hg_wait_slot()'s own comments
++	 * and docs/REWRITE_ROADMAP.md for the mechanism and why this is safe to
++	 * attempt (it reuses Mali's existing dependency scoreboard, the same
++	 * one Mesa's own driver already relies on every frame -- it is not new,
++	 * unverified register-level behavior, just a new use of it here).
++	 * Off by default: with it off this is the exact two hg_run() calls this
++	 * file has always made, byte for byte.
++	 */
++	static int hg_batch = -1;
++	if (hg_batch < 0) {
++		int v = 0;
++		hg_batch = (PE_parse_boot_argn("herogpu_batch", &v, sizeof(v)) && v) ? 1 : 0;
++	}
++	bool ok;
++	if (hg_batch) {
++		/*
++		 * Distinct Index values so the scoreboard can tell the two jobs
++		 * apart: both have shared Index 1 since hfb_setup_locked() wrote
++		 * it once (fine when run strictly sequentially, as today; not
++		 * fine once both are in flight at once). Tiler's Index moves to
++		 * 2 here, every frame -- cheap, and it must be reasserted every
++		 * frame because the non-batched branch below leaves it at the
++		 * setup-time value of 1 for the next frame if herogpu_batch is
++		 * ever toggled back off. The fragment job's own Index is
++		 * untouched (stays 1); its Dependency 1 (word5, bits 0-15) is
++		 * set to tiler's 2, so hardware -- not this function -- holds
++		 * the fragment job off until the tiler job completes.
++		 */
++		hg_wr32(scr, S_TILER_JOB + 16, 1u | (7u << 1) | (2u << 16));
++		hg_wr32(scr, S_FRAG_JOB + 20, 2u);
++		__asm__ volatile ("dsb sy" ::: "memory");
++		hg_wr(hg_gpu, MMU_IRQ_CLEAR, 0xffffffffu);
++		hg_wr(hg_gpu, JOB_IRQ_CLEAR, 0xffffffffu);
++		hg_kick(1, HG_SCR_VA + S_TILER_JOB);
++		hg_kick(0, HG_SCR_VA + S_FRAG_JOB);
++		/* & (not &&): both slots were kicked, so both must be waited for
++		 * regardless of whether the first one failed -- an unwaited,
++		 * already-kicked fragment job left sitting on JS0 would still be
++		 * running (or stuck) the next time this function is called. */
++		ok = hg_wait_slot(1, "PRESENT tiler job (batched)", scr + S_TILER_JOB)
++		    & hg_wait_slot(0, "PRESENT fragment job (batched)", scr + S_FRAG_JOB);
++	} else {
++		hg_job_va = HG_SCR_VA + S_TILER_JOB;
++		hg_job_cpu = scr + S_TILER_JOB;
++		ok = hg_run(1, "PRESENT tiler job");
++		if (ok) {
++			hg_job_va = HG_SCR_VA + S_FRAG_JOB;
++			hg_job_cpu = scr + S_FRAG_JOB;
++			ok = hg_run(0, "PRESENT fragment job");
++		}
+ 	}
+ 	hg_job_va = HG_TEST_VA;
+ 	hg_job_cpu = 0;
