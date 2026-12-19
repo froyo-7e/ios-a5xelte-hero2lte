@@ -1,0 +1,32 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -630,6 +630,29 @@
+ 	put32(out, 0x44, s->cacheMode);
+ 	put32(out, 0x50, s->parentID);
+ 	put32(out, 0x54, 1);
++	if (s->planeCount == 0) {
++		/*
++		 * (0415) The common case -- an ordinary RGBA surface, no explicit
++		 * planes -- left the planes[0] entry (out + 0x68) all zero from the
++		 * bzero() above, since the loop below never runs when planeCount is
++		 * 0. iOS's own -texImageIOSurface: (and other callers that go
++		 * through IOSurfaceClient's per-plane accessors) read planes[0]
++		 * unconditionally, not gated on planeCount, so a non-planar surface
++		 * came back as "0 planes", matching the Note FE 0464 comment above
++		 * about planar surfaces' bytesPerRow being read from the wrong
++		 * offset -- same family of bug, opposite case. Fill plane 0 in from
++		 * the surface's own top-level geometry, which already describes
++		 * exactly this when there's only one plane.
++		 */
++		put32(out, 0x68 + 0x00, s->width);
++		put32(out, 0x68 + 0x04, s->height);
++		put32(out, 0x68 + 0x10, s->bytesPerRow);
++		put32(out, 0x68 + 0x0c, s->offset);
++		put32(out, 0x68 + 0x14, s->allocSize);
++		memcpy(out + 0x68 + 0x18, &s->bytesPerElement, 2);
++		out[0x68 + 0x1a] = s->elementWidth;
++		out[0x68 + 0x1b] = s->elementHeight;
++	}
+ 	for (uint32_t i = 0; i < s->planeCount; i++) {
+ 		uint8_t *p = out + 0x68 + i * 0x80;
+ 		const struct sweet_surface_plane *pl = &s->planes[i];
