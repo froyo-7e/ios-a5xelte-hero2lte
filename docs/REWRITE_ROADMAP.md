@@ -285,17 +285,28 @@ Order chosen to keep the boot stable:
    - `+0x14` bits0-15 Dependency 1, bits16-31 Dependency 2 (16-bit each)
    - `+0x18` Next (64-bit address; same-slot chaining only, per above)
 
-   **The one real subtlety found so far, not yet resolved:** `hg_run()`
-   (lines ~874-999) does one combined kick-then-wait per call, and its kick
-   half unconditionally clears *all* job-IRQ bits
-   (`hg_wr(hg_gpu, JOB_IRQ_CLEAR, 0xffffffffu)`) before starting. Splitting
-   it into separate `hg_kick()`/`hg_wait()` halves (needed so both slots can
-   be kicked before either is waited on) means the second kick's IRQ-clear
-   could race and clobber the first job's already-raised completion bit if
-   it finished fast — this needs a real fix (clear only that slot's bit, or
-   track pending bits before clearing), not a shrug. `hg_run()` has three
-   other existing callers (`hg_job_write_value()`, the "DRAW"/"all cores"
-   paths) that must keep working unchanged through this split.
+   **Update 2026-12-19, implemented, not phone-tested: the subtlety above is
+   fixed, and this is now real code behind a boot-arg.** Patch
+   `0414-herogpu-job-batching.patch` adds `hg_kick()`/`hg_wait_slot()` as
+   brand new functions — `hg_run()` itself is untouched, still one combined
+   kick-then-wait call, still used exactly as before by its three other
+   callers (`hg_job_write_value()`, the "DRAW"/"all cores" paths,
+   `herolte_gpu_submit()`). The IRQ-clear race is fixed by scoping:
+   `hg_wait_slot()` clears only its own slot's done/error bits
+   (`(1u << js) | (1u << (js + 16))`) instead of the whole register, so
+   waiting on the tiler job can no longer clobber the fragment job's
+   completion bit if it raced ahead. `hgp_draw_locked()`'s present path now
+   branches on a new boot-arg, `herogpu_batch` (default 0): off, it's the
+   exact two `hg_run()` calls this file has always made, byte for byte; on,
+   it gives the tiler job a distinct `Index` (2, instead of sharing the
+   fragment job's `Index` of 1 as both have had since one-time setup), sets
+   the fragment job's `Dependency 1` to that 2, kicks both slots, then waits
+   on both. **Still needed:** a phone boot with `herogpu_batch=1` — nothing
+   here has been verified on real hardware, and this is squarely the kind
+   of change (two job slots genuinely running at once, a scoreboard
+   dependency doing the ordering instead of a CPU wait) that needs its own
+   boot to trust. Revert by dropping the boot-arg if it hangs or corrupts
+   a frame.
    - `gpu/mesa/herodrm.c:submit()` emits one batch per frame instead of one
      call per job; keep the existing single-submit path as fallback.
    - Core affinity `SHADER_PRESENT_LO = 0xff0f` only with 5–10 ms power-off
