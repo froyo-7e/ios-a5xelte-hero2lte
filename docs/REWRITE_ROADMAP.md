@@ -84,12 +84,25 @@ Today the seed is almost always 1, `WrapClientImage` (selector 6) is refused,
 and `surface_changed()` samples one eighth of the rows per frame and skips
 surfaces with planes > 0.
 
-- In `IOSurfaceUnlock` (trap 3) increment the seed in the mapping shared with
-  userland whenever `!(options & kIOSurfaceLockReadOnly)`.
-- Implement selector 6 in `SweetSurface.cpp` on the model of selector 7, and
-  always populate `planes[0]` (width, height, bytesPerRow, offset) so the
-  `0 planes` case in `-texImageIOSurface:` disappears.
-- Replace blind cache flushes with dirty-range maintenance (`dc cvac`, `dsb sy`).
+- ~~In `IOSurfaceUnlock` (trap 3) increment the seed...~~ **Already done,
+  found 2026-12-19 while checking this section's own claims against the
+  code**: `trapUnlock()` already calls `sweet_surface_seed_out(s, seedOut,
+  !((uintptr_t)options & kIOSurfaceLockReadOnly))` — this doc just hadn't
+  been updated to say so.
+- Implement selector 6 in `SweetSurface.cpp` on the model of selector 7:
+  **still refused, confirmed still accurate.** The code's own comment
+  explains why: an earlier attempt returned a client with null pointers and
+  `IOSurfaceGetBulkAttachments` faulted on it. Needs a real implementation,
+  not a retry of the same shape.
+- ~~always populate `planes[0]`...~~ **Done 2026-12-19**, patch
+  `0415-sweetsurface-plane0.patch`: `sweet_surface_fill_result()` only
+  filled per-plane entries when `planeCount > 0`; an ordinary single-plane
+  RGBA surface (everything backboardd draws) left `planes[0]` all zero,
+  which `-texImageIOSurface:` reads unconditionally. Now synthesizes
+  `planes[0]` from the surface's own top-level geometry when
+  `planeCount == 0`. Purely additive, not boot-tested.
+- Replace blind cache flushes with dirty-range maintenance (`dc cvac`, `dsb sy`):
+  still open.
 
 ## Level 2 — Exynos 8890 subsystems (3–8 weeks)
 
