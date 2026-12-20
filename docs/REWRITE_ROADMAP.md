@@ -101,8 +101,23 @@ surfaces with planes > 0.
   which `-texImageIOSurface:` reads unconditionally. Now synthesizes
   `planes[0]` from the surface's own top-level geometry when
   `planeCount == 0`. Purely additive, not boot-tested.
-- Replace blind cache flushes with dirty-range maintenance (`dc cvac`, `dsb sy`):
-  still open.
+- ~~Replace blind cache flushes with dirty-range maintenance...~~ **Investigated
+  2026-12-20, closed as not a kernel bug.** Found two `dc cvac` sites:
+  `AppleCLCD::gpuPresent()` in `SweetFramebuffer.cpp` and `hg_gpu_copy_test()`
+  (a `herogpu=7` debug tool, always full-screen by design — correct as-is)
+  in `herolte_gpu.c`. `gpuPresent()`'s flush loop already walks only
+  `[sx,sy)..(sx+w,sy+h)` from the swap record's own rect — it is not
+  hardcoded to the whole surface. But the GPU-present path is only taken
+  when `w == fLogicalW && h == fLogicalH` (`SweetFramebuffer.cpp:1013-1014`),
+  so in practice it is *always* called with the full panel rect; tracing the
+  rect back (`SweetFramebuffer.cpp:~930-943`) confirms `sx/sy/dx/dy/w/h` are
+  the real per-frame swap record from userland (backboardd/CoreAnimation),
+  not a kernel-side shortcut — the kernel is honestly flushing exactly the
+  rect it was told is dirty. A smaller flush would require true damage-rect
+  tracking in CoreAnimation's render server (backboardd) so it stops sending
+  full-panel rects for partial UI updates, which is a userland compositor
+  change, not a kernel cache-maintenance bug, and out of scope for an
+  isolated, hardware-untested kernel patch. No code changed for this item.
 
 ## Level 2 — Exynos 8890 subsystems (3–8 weeks)
 
