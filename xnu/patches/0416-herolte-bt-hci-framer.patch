@@ -1,0 +1,174 @@
+--- /dev/null
++++ b/bsd/dev/herolte_bt_hci.c
+@@ -0,0 +1,171 @@
++/*
++ * HEROLTE/HERO2LTE Bluetooth: HCI H4 UART framing, transport-agnostic.
++ *
++ * The BCM4359 combo chip's Bluetooth side is plain Bluetooth HCI over a
++ * UART using the standard "H4" framing (Bluetooth Core Spec v5, Vol 4,
++ * Part A) -- a public, stable protocol, unlike the BCM4773 sensor-hub's
++ * SPI RPC (see docs/sensors-ssp-findings.md in the main repo: that one is
++ * closed-source and genuinely blocked; this one is not).
++ *
++ * This file deliberately does NOT touch UART1 hardware. Confirmed from the
++ * real Samsung kernel source (github.com/8890q/android_kernel_samsung_
++ * universal8890) that UART1 (serial_1, uart@14C20000) is gated through the
++ * same Samsung PWRCAL clock layer that also blocks SPI1 for the sensor
++ * hub -- not resolved yet (see docs/bluetooth-bcm4359-findings.md). Until
++ * that's resolved there is no byte source/sink to wire this to, so this
++ * file is pure, hardware-independent framing logic: feed it bytes as they
++ * arrive (from wherever they end up arriving from), get back complete HCI
++ * packets. It has no boot-arg because it does nothing at boot -- nothing
++ * calls into this file yet; it's not linked into any init path.
++ *
++ * H4 framing: every packet starts with a one-byte packet-type indicator,
++ * then a type-specific header, then a type-specific payload length:
++ *
++ *   0x01 HCI_COMMAND: [type][opcode:2][param_len:1][params...]
++ *   0x02 HCI_ACL_DATA: [type][handle+flags:2][data_len:2][data...]
++ *   0x03 HCI_SCO_DATA: [type][handle+flags:2][data_len:1][data...]
++ *   0x04 HCI_EVENT:    [type][event_code:1][param_len:1][params...]
++ *
++ * (Bluetooth Core Spec v5.x, Vol 4 Part A section 2; Vol 2 Part E for the
++ * command/event header shapes.) Only the lengths needed to know how many
++ * more bytes make a complete packet are decoded here -- command opcodes,
++ * event codes and ACL handles are passed through untouched to the caller.
++ */
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/debug.h>
++
++#define HBT_PKT_MAX        1028u   /* 4-byte max header + 1024-byte max HCI payload */
++
++enum {
++	HBT_TYPE_COMMAND = 0x01,
++	HBT_TYPE_ACL     = 0x02,
++	HBT_TYPE_SCO     = 0x03,
++	HBT_TYPE_EVENT   = 0x04,
++};
++
++enum {
++	HBT_ST_TYPE = 0,    /* waiting for the 1-byte packet-type indicator */
++	HBT_ST_HDR,         /* waiting for the rest of the fixed header */
++	HBT_ST_BODY,        /* waiting for the variable-length payload */
++};
++
++struct herolte_bt_hci_framer {
++	uint8_t  buf[HBT_PKT_MAX];
++	uint32_t have;          /* bytes filled into buf so far */
++	uint32_t need;          /* bytes still needed before the next state change */
++	uint8_t  state;
++	uint8_t  type;          /* HBT_TYPE_* once known */
++};
++
++/* Fixed-header byte count (after the type byte) per packet type, and the
++ * byte offset within that fixed header holding the final payload-length
++ * field -- 1 byte for COMMAND/EVENT/SCO, 2 bytes (little-endian) for ACL. */
++static void
++hbt_header_shape(uint8_t type, uint32_t *hdr_len, uint32_t *len_off, uint32_t *len_width)
++{
++	switch (type) {
++	case HBT_TYPE_COMMAND:
++		*hdr_len = 3; *len_off = 2; *len_width = 1;  /* opcode(2) + param_len(1) */
++		break;
++	case HBT_TYPE_EVENT:
++		*hdr_len = 2; *len_off = 1; *len_width = 1;  /* event_code(1) + param_len(1) */
++		break;
++	case HBT_TYPE_SCO:
++		*hdr_len = 3; *len_off = 2; *len_width = 1;  /* handle+flags(2) + data_len(1) */
++		break;
++	case HBT_TYPE_ACL:
++	default:
++		*hdr_len = 4; *len_off = 2; *len_width = 2;  /* handle+flags(2) + data_len(2) */
++		break;
++	}
++}
++
++void
++herolte_bt_hci_framer_init(struct herolte_bt_hci_framer *f)
++{
++	bzero(f, sizeof(*f));
++	f->state = HBT_ST_TYPE;
++	f->need = 1;
++}
++
++/*
++ * Feed one incoming byte. Returns 1 and leaves a complete packet in
++ * f->buf[0 .. f->have-1] (type byte included) the instant the packet is
++ * complete -- the caller must consume/copy it before the next call, since
++ * the next byte fed will start resetting the framer back to HBT_ST_TYPE.
++ * Returns 0 while a packet is still in progress. A malformed/oversized
++ * packet resets the framer and is otherwise silently dropped (there is no
++ * way to resynchronize an H4 stream except by byte-counting forward, same
++ * as every real H4 host stack does).
++ */
++int
++herolte_bt_hci_framer_feed(struct herolte_bt_hci_framer *f, uint8_t byte)
++{
++	if (f->have >= HBT_PKT_MAX) {
++		herolte_bt_hci_framer_init(f);
++	}
++
++	f->buf[f->have++] = byte;
++
++	switch (f->state) {
++	case HBT_ST_TYPE: {
++		uint32_t hdr_len, len_off, len_width;
++		f->type = byte;
++		if (byte != HBT_TYPE_COMMAND && byte != HBT_TYPE_ACL &&
++		    byte != HBT_TYPE_SCO && byte != HBT_TYPE_EVENT) {
++			/* Not a valid H4 type byte: drop it and keep looking --
++			 * this is how every H4 host resynchronizes after noise. */
++			herolte_bt_hci_framer_init(f);
++			return 0;
++		}
++		hbt_header_shape(f->type, &hdr_len, &len_off, &len_width);
++		f->state = HBT_ST_HDR;
++		f->need = hdr_len;
++		(void)len_off; (void)len_width;
++		return 0;
++	}
++	case HBT_ST_HDR: {
++		if (--f->need > 0) {
++			return 0;
++		}
++		/* Fixed header just completed: pull the payload length out of it. */
++		uint32_t hdr_len, len_off, len_width;
++		hbt_header_shape(f->type, &hdr_len, &len_off, &len_width);
++		uint32_t base = 1 + len_off;  /* +1 for the type byte already in buf[0] */
++		uint32_t paylen = f->buf[base];
++		if (len_width == 2) {
++			paylen |= ((uint32_t)f->buf[base + 1]) << 8;
++		}
++		if (1 + hdr_len + paylen > HBT_PKT_MAX) {
++			/* Can't happen with real hardware (max HCI payload is 255 for
++			 * COMMAND/EVENT/SCO, 65535 capped by L2CAP MTU well under 1024
++			 * in practice for this chip) -- defensive only. */
++			herolte_bt_hci_framer_init(f);
++			return 0;
++		}
++		if (paylen == 0) {
++			return 1;   /* complete already, e.g. a zero-length event */
++		}
++		f->state = HBT_ST_BODY;
++		f->need = paylen;
++		return 0;
++	}
++	case HBT_ST_BODY:
++	default:
++		if (--f->need > 0) {
++			return 0;
++		}
++		return 1;   /* payload just completed: whole packet is in f->buf */
++	}
++}
++
++/* Call once the caller has copied/consumed a packet the feed function
++ * returned complete, before feeding the next byte. */
++void
++herolte_bt_hci_framer_reset(struct herolte_bt_hci_framer *f)
++{
++	herolte_bt_hci_framer_init(f);
++}
++#endif /* ARM64_BOARD_CONFIG_HEROLTE */

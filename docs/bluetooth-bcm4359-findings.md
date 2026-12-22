@@ -125,7 +125,16 @@ clock-gate register, possibly solvable together with SPI1). In order:
    `BlueTool` expect — not yet investigated at all; likely needs the same
    kind of ADT-node work the Wi-Fi bring-up needed for `wifid` to launch
    (`HEROLTE_PROGRESS.md`'s `_LimitLoadToDeviceTree` / `mkadt_herolte.py`
-   precedent is directly reusable here).
+   precedent is directly reusable here). **The H4 framing half of this is
+   done**, patch `0416-herolte-bt-hci-framer.patch`:
+   `bsd/dev/herolte_bt_hci.c`, a standalone, hardware-independent
+   byte-stream state machine (`herolte_bt_hci_framer_feed()`) that frames
+   COMMAND/ACL/SCO/EVENT H4 packets per the Core Spec header shapes. It
+   does not touch UART1 or any register — it has no byte source to read
+   from yet (blocked on the clock gate above) and is not linked into any
+   init path, so it's safe to land now and wire up once a byte source
+   exists. Brace-balanced, round-trip patch-verified; not boot-tested
+   (nothing calls it yet, so there's nothing to boot-test).
 4. Locating or confirming the BCM4359 `.hcd` patchram firmware — check the
    existing Wi-Fi firmware drop zone first.
 
