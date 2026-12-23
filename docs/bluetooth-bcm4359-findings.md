@@ -120,13 +120,39 @@ clock-gate register, possibly solvable together with SPI1). In order:
    for SPI1) also covers UART1's bits on the same block.
 2. GPIO power/LPM sequencing (`BT_EN`/`BT_WAKE`/`BT_HOST_WAKE`) — not
    blocked, same GPIO-write pattern as existing drivers in this port.
-3. A BSD UART driver speaking H4 framing (standard, public spec) + an
-   IOKit Bluetooth transport service in the shape iOS's `bluetoothd`/
-   `BlueTool` expect — not yet investigated at all; likely needs the same
-   kind of ADT-node work the Wi-Fi bring-up needed for `wifid` to launch
-   (`HEROLTE_PROGRESS.md`'s `_LimitLoadToDeviceTree` / `mkadt_herolte.py`
-   precedent is directly reusable here). **The H4 framing half of this is
-   done**, patch `0416-herolte-bt-hci-framer.patch`:
+3. A BSD UART driver speaking H4 framing (standard, public spec) + the
+   interface iOS's `bluetoothd`/`BlueTool` expect underneath.
+   **The real target shape is now confirmed, from public iOS jailbreak/
+   device-node documentation (theiphonewiki.com/wiki/Device_Nodes,
+   theapplewiki.com/wiki/Bluetooth, and a 2009 BTstack mailing-list post
+   confirming the same from the userland side) — not guessed:** real
+   iPhones do NOT expose Bluetooth through a custom IOKit
+   `IOBluetoothHCIController`-style matching service that userland talks
+   to via some bespoke API. Userland (`BlueTool`, `BTServer`/`bluetoothd`)
+   just opens a **plain BSD tty device node**, `/dev/tty.bluetooth` (and
+   `/dev/cu.bluetooth` for the non-blocking-open variant, the usual
+   `tty.*`/`cu.*` pairing every BSD serial device has) — same device-node
+   style already confirmed for `tty.debug`/`tty.iap` on real hardware.
+   `BlueTool` configures it via a script
+   (`/etc/bluetool/iPhone1,1.init.script` historically) and from there
+   it's termios + raw read/write of H4 bytes, same as any other serial
+   port — all HCI framing/parsing is almost certainly done entirely in
+   `bluetoothd` userland, not by anything in the kernel.
+   This matters a lot for scope: it means **no custom IOKit transport
+   service needs reverse-engineering at all** — the kernel-side job is
+   "register a tty device node backed by UART1's byte stream," which is a
+   much smaller and more standard piece of work than the Wi-Fi bring-up's
+   custom `SweetWLAN.cpp`/`IONetworkStack` substitute needed (there is no
+   IOKit-level `wifid`-style `_LimitLoadToDeviceTree` matching to solve
+   here — `bluetoothd` just needs the tty node to exist and be openable).
+   It also means the H4 framer below may turn out to be unnecessary on
+   the kernel side (if `bluetoothd` does all its own framing on the raw
+   byte stream, as the real BTstack/BTdaemon precedent above suggests) —
+   worth keeping, since it's free/harmless and useful for kernel-side
+   diagnostics regardless, but don't assume it's load-bearing for the
+   real transport until that's actually checked against how `bluetoothd`
+   opens and reads the node on this iOS version.
+   **The H4 framing half is done**, patch `0416-herolte-bt-hci-framer.patch`:
    `bsd/dev/herolte_bt_hci.c`, a standalone, hardware-independent
    byte-stream state machine (`herolte_bt_hci_framer_feed()`) that frames
    COMMAND/ACL/SCO/EVENT H4 packets per the Core Spec header shapes. It
