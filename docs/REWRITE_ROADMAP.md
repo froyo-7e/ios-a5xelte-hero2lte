@@ -153,6 +153,44 @@ LDO32/LDO33 (sec_ts), BUCK6 and S2MPB02 LDO16, then WFI/power-collapse the
 clusters, waking on GPA0-5 (Home) / GPA2-4 (Power). Wake reverses the sequence:
 `0x11` SLPOUT, re-init sec_ts, `0x29` display on, SwapEnd.
 
+**Update 2026-12-22/23: scoped down and partially implemented.** Looked at
+what's genuinely safe to do without guessing a register this port has
+never confirmed, versus what's new, first-of-its-kind territory:
+
+- The panel DCS commands (`0x28`/`0x10`/`0x29`/`0x11`), DSI ULPS, and
+  clock-gating DECON/DSIM/G3D are **not implemented** — this kernel has
+  never once sent a command to the panel (S-Boot does all panel init
+  before XNU boots; everywhere this port touches DECON/DSIM today is a
+  read, for diagnostics). Writing a first-of-its-kind DSI command
+  transmission on a guess risks a stuck/unresponsive panel, not just a
+  clean hang — worse than this project's usual "hangs safely, reboot
+  fixes it" risk profile. Not attempted; needs either a confirmed DSIM
+  command-FIFO reference or a real boot to iterate against.
+- `BUCK6` (vdd_g3d) on/off and `S2MPB02 LDO16` are also **not
+  implemented** — only `0x26` (BUCK6's voltage-output register) is
+  confirmed in this codebase (`herolte_gpu.c`'s own comment calls it
+  `PMIC_G3D_OUT`); the separate on/off `CTRL` register Samsung's S2MPS16
+  normally keeps next to it has never been read or written here, so
+  guessing its address is the same category of risk this project already
+  declines elsewhere (SPI1/UART1 clock-gate, BCM4773 wire RPC).
+  Decided not to guess it.
+- **Implemented, patch `0417-herolte-touch-sleep.patch`:** LDO32/LDO33
+  (tsp_io/tsp_avdd, the touch IC's own supplies) now power down a few
+  seconds after the screen goes off and back up the instant it doesn't,
+  via `herolte_apm_touch_power()` in `herolte_touch.c` — reusing the
+  exact register addresses and ENABLE bit (`0xc0`) `apm_touch_power_on()`
+  already proves safe on this hardware, just toggled off instead of only
+  ever on. Wired into `herolte_gpu.c`'s existing `hg_power_thread`,
+  edge-triggered on the same `screen_off` flag the GPU DVFS throttle
+  already uses. Gated behind `herotouchsleep` (default 0, off) — this is
+  new, additive power-saving, not a dependency of anything else, so
+  there's no reason to risk it before a real boot confirms it.
+  Not boot-tested.
+
+Net: this item is now "the genuinely safe slice landed; the rest stays
+blocked on confirmed registers, same as the sensor/Bluetooth clock-gate
+items" rather than fully open.
+
 ### 7. Recover physical RAM and tune the VM compressor
 
 Audit `/reserved-memory` in the live DTB: return unused carveouts (CP shared

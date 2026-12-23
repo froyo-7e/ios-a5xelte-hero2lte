@@ -1,0 +1,94 @@
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -185,6 +185,7 @@
+ extern bool herolte_std_pmic_read(uint8_t reg, uint8_t *value);
+ extern bool herolte_apm_pmic_read(uint8_t reg, uint8_t *value);   /* herolte (0408): read-only Apollo cluster log */
+ extern bool herolte_std_pmic_write(uint8_t reg, uint8_t value);
++extern bool herolte_apm_touch_power(bool on);   /* herolte_touch.c (0417): tsp_io/tsp_avdd LDO32/33 */
+ 
+ static void
+ hg_pmic_dump(void)
+@@ -3171,6 +3172,9 @@
+ 	uint32_t period_ms = 200;          /* (0396) the pass just slept; 1000 ms with the screen long off */
+ 	uint64_t last_log = 0;
+ 	int top = -1000, seen_max = -1000;
++	uint32_t touchsleep = 0;
++	bool touch_off = false;            /* (0417) current commanded state, edge-detected below */
++	PE_parse_boot_argn("herotouchsleep", &touchsleep, sizeof(touchsleep));
+ 	for (;;) {
+ 		hg_msleep(period_ms);
+ 		uint64_t now = mach_absolute_time(), off = herolte_screen_off_at, ns = 0;
+@@ -3256,6 +3260,23 @@
+ 		 * five, so fewer wake-ups while nothing is drawn; the screen coming back is seen within a second (it was 200 ms).
+ 		 */
+ 		period_ms = (screen_off && ns > 30ull * NSEC_PER_SEC && !hc.high && !hot_now) ? 1000u : 200u;
++		/*
++		 * (0417) Touch IC supplies (tsp_io/tsp_avdd, LDO32/33) off a few
++		 * seconds after the screen goes off, back on the instant it
++		 * doesn't; edge-triggered off screen_off itself (not the >30s
++		 * "quiet" window above) so wake stays fast. Off by default
++		 * (herotouchsleep=0): this is new, additive power-saving, not a
++		 * dependency of anything else here, so there is no reason to risk
++		 * it before it is boot-tested.
++		 */
++		if (touchsleep && screen_off != touch_off) {
++			if (herolte_apm_touch_power(!screen_off)) {
++				touch_off = screen_off;
++				printf("HEROLTE POWER: touch IC %s\n", screen_off ? "off" : "on");
++			} else {
++				printf("HEROLTE POWER: touch IC %s failed (APM not ready?)\n", screen_off ? "off" : "on");
++			}
++		}
+ 		uint64_t since = 0;
+ 		absolutetime_to_nanoseconds(now - last_log, &since);
+ 		if (last_log == 0 || since > 60ull * NSEC_PER_SEC) {
+--- a/bsd/dev/herolte_touch.c
++++ b/bsd/dev/herolte_touch.c
+@@ -515,6 +515,47 @@
+ 	return apm_ready && apm_pmic_write(0x26, value);
+ }
+ 
++/*
++ * (0417) For herolte_gpu.c's screen-off thread: power tsp_io/tsp_avdd
++ * (LDO32/LDO33) down when the screen has been off for a while, and back up
++ * before it comes back on. Same register addresses and ENABLE bit (0xc0)
++ * apm_touch_power_on() already proves safe below -- no new register is
++ * guessed here. Power-down order (LDO33 then LDO32) is the reverse of the
++ * proven power-up order (LDO32 then LDO33), the usual convention for
++ * tearing down a supply pair in the opposite order they were brought up,
++ * even though both LDOs here have no documented ordering dependency on
++ * each other. Refused (returns false, writes nothing) until the touch
++ * thread has started the APM, same guard as every other APM accessor here.
++ */
++bool herolte_apm_touch_power(bool on);
++bool
++herolte_apm_touch_power(bool on)
++{
++	uint8_t l32 = 0, l33 = 0;
++
++	if (!apm_ready || !apm_pmic_read(S2MPS16_L32CTRL, &l32) ||
++	    !apm_pmic_read(S2MPS16_L33CTRL, &l33)) {
++		return false;
++	}
++	if (on) {
++		if (!(l32 & S2MPS16_ENABLE) && !apm_pmic_write(S2MPS16_L32CTRL, l32 | S2MPS16_ENABLE)) {
++			return false;
++		}
++		delay(1000);
++		if (!(l33 & S2MPS16_ENABLE) && !apm_pmic_write(S2MPS16_L33CTRL, l33 | S2MPS16_ENABLE)) {
++			return false;
++		}
++	} else {
++		if ((l33 & S2MPS16_ENABLE) && !apm_pmic_write(S2MPS16_L33CTRL, l33 & ~S2MPS16_ENABLE)) {
++			return false;
++		}
++		if ((l32 & S2MPS16_ENABLE) && !apm_pmic_write(S2MPS16_L32CTRL, l32 & ~S2MPS16_ENABLE)) {
++			return false;
++		}
++	}
++	return true;
++}
++
+ /* Switch on tsp_io (LDO32) then tsp_avdd (LDO33) via the APM. */
+ static bool
+ apm_touch_power_on(void)
