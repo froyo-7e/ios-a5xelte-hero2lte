@@ -89,7 +89,22 @@ surfaces with planes > 0.
   code**: `trapUnlock()` already calls `sweet_surface_seed_out(s, seedOut,
   !((uintptr_t)options & kIOSurfaceLockReadOnly))` — this doc just hadn't
   been updated to say so.
-- Implement selector 6 in `SweetSurface.cpp` on the model of selector 7:
+- **Correction 2026-12-25 (read the code again):** there is no working
+  selector 7 to model selector 6 on — `case 6` and `case 7` in
+  `SweetSurface.cpp` share one body and are *both* refused
+  (`kIOReturnUnsupported`), by design, so the library returns NULL and
+  CoreAnimation takes its copying path. Wrapping the client's own memory
+  already works, just through a different door: `create()` honours the
+  `IOSurfaceAddress` property (page-aligned only) with
+  `IOMemoryDescriptor::withAddressRange(... fTask)` + `prepare()`, so the
+  surface *is* the client's pages. What 6/7 would add is the
+  lock-result-shaped reply that becomes an `IOSurfaceClient`, whose exact
+  field layout (it faulted at `NULL+0x30` in `IOSurfaceGetBulkAttachments`)
+  is not documented anywhere here, so implementing it would be guessing,
+  and nothing observed is broken by the refusal. Left refused. A future
+  attempt needs the real `IOSurfaceClient` layout from a disassembly of
+  IOSurface.framework first.
+- (original note, superseded) Implement selector 6 in `SweetSurface.cpp` on the model of selector 7:
   **still refused, confirmed still accurate.** The code's own comment
   explains why: an earlier attempt returned a client with null pointers and
   `IOSurfaceGetBulkAttachments` faulted on it. Needs a real implementation,
