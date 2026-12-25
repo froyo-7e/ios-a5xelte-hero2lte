@@ -376,7 +376,10 @@ Order chosen to keep the boot stable:
    `hg_wait_slot()` clears only its own slot's done/error bits
    (`(1u << js) | (1u << (js + 16))`) instead of the whole register, so
    waiting on the tiler job can no longer clobber the fragment job's
-   completion bit if it raced ahead. `hgp_draw_locked()`'s present path now
+   completion bit if it raced ahead. (Host-modelled 2026-12-25 in
+   `tools/tests/job_irq_sim.c`: the old full clear loses the fragment bit in the
+   both-done race, the scoped clear doesn't; models the register protocol only,
+   not the GPU.) `hgp_draw_locked()`'s present path now
    branches on a new boot-arg, `herogpu_batch` (default 0): off, it's the
    exact two `hg_run()` calls this file has always made, byte for byte; on,
    it gives the tiler job a distinct `Index` (2, instead of sharing the
