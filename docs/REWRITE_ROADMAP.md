@@ -413,3 +413,14 @@ frame time gets worse, frames tear, touch dies or Wi-Fi disconnects.
 
 Every step must keep the boot stable, Wi-Fi and touch working, and must be
 measured against `tools/herolte-log-pull.py` frame counters before and after.
+
+### Level 3 groundwork: `tools/air/air_inspect.py` (2026-12-25, host-only)
+
+Finds LLVM bitcode inside a `.metallib` by scanning for the bitcode magics
+(raw `BC C0 DE` and the `0x0B17C0DE` wrapper), runs `llvm-dis`, and reports the
+triple, `air.vertex/fragment/kernel` entry points and every `air.*` intrinsic
+used, i.e. the list a NIR frontend has to implement. Tested only on
+hand-written AIR-shaped modules in a fake container
+(`tools/air/tests/test_air_inspect.sh`). Not yet run on a real Apple-compiled
+`.metallib`: the real container header (function name/tag table) is not parsed,
+and real AIR metadata may be shaped differently from the hand-written samples.
