@@ -161,6 +161,11 @@ clock-gate register, possibly solvable together with SPI1). In order:
    init path, so it's safe to land now and wire up once a byte source
    exists. Brace-balanced, round-trip patch-verified; not boot-tested
    (nothing calls it yet, so there's nothing to boot-test).
+   **Host-tested 2026-12-25** with a real compiler (`-Wall -Wextra`,
+   ASan/UBSan): `tools/tests/bt_hci_framer_test.sh` extracts the file from
+   the patch itself and checks all four packet types, a 300-byte ACL,
+   zero-length packets, back-to-back packets with leading noise, and an
+   oversize length (dropped, framer recovers). All pass.
 4. Locating or confirming the BCM4359 `.hcd` patchram firmware — check the
    existing Wi-Fi firmware drop zone first.
 
