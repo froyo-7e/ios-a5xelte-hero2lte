@@ -424,3 +424,18 @@ hand-written AIR-shaped modules in a fake container
 (`tools/air/tests/test_air_inspect.sh`). Not yet run on a real Apple-compiled
 `.metallib`: the real container header (function name/tag table) is not parsed,
 and real AIR metadata may be shaped differently from the hand-written samples.
+
+### Audit of 0416/0417 (2026-12-26, host-only): three bugs, fixed in 0418
+
+- 0417 could never work on hero2lte: it used the APM mailbox, which never
+  answers there. 0418 uses the standard HSI2C PMIC path on hero2lte.
+- 0417 powered the touch IC back on without `SENSE_ON`, so touch would likely
+  have stayed dead after wake. The poll thread is now parked before power-off
+  and resumes sensing afterwards.
+- 0416 underflowed its byte counter if a finished packet was not followed by
+  `reset()`, and the file was not in `bsd/conf/files`, so no build compiled it.
+
+All 0001-0418 patches apply to clean `xnu-8796.141.3` (the only skips are four
+of darwin-xnu-build's own patches). No full kernel compile yet (CI runners not
+acquiring jobs). Test on herolte and hero2lte separately with
+`herotouchsleep=1`: screen off, 10 s, screen on, check touch.

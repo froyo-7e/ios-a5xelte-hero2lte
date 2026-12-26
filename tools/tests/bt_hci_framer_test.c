@@ -56,6 +56,22 @@ int main(void) {
     /* and the framer must still work right after */
     CHECK(feed_all(&f, reset, 4, lens, 8) == 1 && lens[0] == 4);
 
+    /* a caller that does not call reset(): the next packet must still parse */
+    for (int round = 0; round < 3; round++) {
+        int got = 0;
+        for (int i = 0; i < 4; i++) got += herolte_bt_hci_framer_feed(&f, reset[i]);
+        CHECK(got == 1 && f.have == 4);
+    }
+    for (int round = 0; round < 2; round++) {       /* zero-length body too */
+        int got = 0;
+        for (int i = 0; i < 5; i++) got += herolte_bt_hci_framer_feed(&f, z[i]);
+        CHECK(got == 1 && f.have == 5);
+    }
+    /* largest ACL payload the buffer is meant to hold: 1024 bytes */
+    static uint8_t top[5 + 1024] = {2, 0x40, 0, 0x00, 0x04};
+    herolte_bt_hci_framer_reset(&f);
+    CHECK(feed_all(&f, top, sizeof top, lens, 8) == 1 && lens[0] == 1029);
+
     printf(fails ? "%d FAILED\n" : "ALL PASSED\n", fails);
     return fails != 0;
 }

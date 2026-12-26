@@ -1,32 +1,78 @@
-/* Host-side test of herolte_apm_touch_power() (xnu patch 0417) against a mock PMIC.
- * Build: extract the function (the lines from "bool herolte_apm_touch_power(bool on);" up to
- * its closing brace in herolte_touch.c) into touch_fn.c next to this file, then
- * cc -Wall -Wextra touch_power_test.c -o t && ./t */
+/* Run through touch_power_test.sh. */
 #include <stdint.h>
 #include <stdbool.h>
-#include <stdio.h>
 #define S2MPS16_L32CTRL 0x5c
 #define S2MPS16_L33CTRL 0x5d
-#define S2MPS16_ENABLE 0xc0
-static bool apm_ready = true;
-static uint8_t reg[256]; static int log_n; static uint8_t log_r[16], log_v[16];
-static bool apm_pmic_read(uint8_t r, uint8_t *v){ *v = reg[r]; return true; }
-static bool apm_pmic_write(uint8_t r, uint8_t v){ reg[r]=v; log_r[log_n]=r; log_v[log_n++]=v; return true; }
-static void delay(int u){ (void)u; }
+#define S2MPS16_SEL_1V85 0x2e
+#define S2MPS16_SEL_3V3 0x3c
+#define S2MPS16_ENABLE 0xc0u
+void delay(int us);
+void ht_msleep(unsigned ms);
+bool herolte_std_pmic_read(uint8_t r, uint8_t *v);
+bool herolte_std_pmic_write(uint8_t r, uint8_t v);
+bool herolte_apm_pmic_read(uint8_t r, uint8_t *v);
+bool herolte_apm_pmic_write(uint8_t r, uint8_t v);
 #include "touch_fn.c"
-static int fails;
-#define CHECK(c) do{ if(!(c)){ printf("FAIL %d: %s\n", __LINE__, #c); fails++; } }while(0)
-int main(void){
-  reg[0x5c]=0xc0|0x12; reg[0x5d]=0xc0|0x2a;          /* both on, with voltage bits */
-  CHECK(herolte_apm_touch_power(false));
-  CHECK(log_n==2 && log_r[0]==0x5d && log_r[1]==0x5c);  /* L33 first, then L32 */
-  CHECK(reg[0x5c]==0x12 && reg[0x5d]==0x2a);            /* voltage bits untouched, enable cleared */
-  log_n=0;
-  CHECK(herolte_apm_touch_power(false) && log_n==0);    /* already off: no writes */
-  CHECK(herolte_apm_touch_power(true));
-  CHECK(log_n==2 && log_r[0]==0x5c && log_r[1]==0x5d);  /* L32 first, then L33 */
-  CHECK(reg[0x5c]==(0xc0|0x12) && reg[0x5d]==(0xc0|0x2a));
-  apm_ready=false; log_n=0;
-  CHECK(!herolte_apm_touch_power(true) && log_n==0);    /* APM not ready: refuse, write nothing */
-  printf(fails?"%d FAILED\n":"ALL PASSED\n", fails); return fails!=0;
+
+#ifndef KERNEL_PART_ONLY
+#include <stdio.h>
+static uint8_t reg[256], log_r[32];
+static int log_n, fail_write_reg = -1, std_used, apm_used;
+static bool thread_alive = true, writes_unparked;
+
+void delay(int us) { (void)us; }
+void ht_msleep(unsigned ms) { (void)ms; if (thread_alive) { ht_parked = ht_suspend; } }
+static bool rd(uint8_t r, uint8_t *v) { *v = reg[r]; return true; }
+static bool wr(uint8_t r, uint8_t v)
+{
+	if (r == fail_write_reg) { return false; }
+	if (!(v & S2MPS16_ENABLE) && !ht_parked) { writes_unparked = true; }
+	reg[r] = v; log_r[log_n++] = r; return true;
 }
+bool herolte_std_pmic_read(uint8_t r, uint8_t *v) { std_used++; return rd(r, v); }
+bool herolte_std_pmic_write(uint8_t r, uint8_t v) { std_used++; return wr(r, v); }
+bool herolte_apm_pmic_read(uint8_t r, uint8_t *v) { apm_used++; return rd(r, v); }
+bool herolte_apm_pmic_write(uint8_t r, uint8_t v) { apm_used++; return wr(r, v); }
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static void fresh(void)
+{
+	reg[0x5c] = 0xc0 | 0x2e; reg[0x5d] = 0xc0 | 0x3c;
+	log_n = 0; fail_write_reg = -1; std_used = apm_used = 0;
+	ht_suspend = ht_parked = false; ht_sensing = true; thread_alive = true;
+}
+
+int main(void)
+{
+	for (int std = 0; std <= 1; std++) {
+		ht_std_pmic = std;
+		fresh();
+		CHECK(herolte_touch_power(false));
+		CHECK(log_n == 2 && log_r[0] == 0x5d && log_r[1] == 0x5c);   /* L33 first */
+		CHECK(reg[0x5c] == 0x2e && reg[0x5d] == 0x3c && ht_suspend);
+		log_n = 0;
+		CHECK(herolte_touch_power(true));
+		CHECK(log_n == 2 && log_r[0] == 0x5c && log_r[1] == 0x5d);   /* L32 first */
+		CHECK(reg[0x5c] == 0xee && reg[0x5d] == 0xfc && !ht_suspend);
+		CHECK(std ? (std_used && !apm_used) : (apm_used && !std_used));
+	}
+	fresh(); ht_sensing = false;                       /* thread never started sensing */
+	CHECK(!herolte_touch_power(false) && log_n == 0);
+	fresh(); thread_alive = false;                     /* thread never parks */
+	CHECK(!herolte_touch_power(false) && log_n == 0 && !ht_suspend);
+	fresh(); reg[0x5d] = 0xc0 | 0x10;                  /* unexpected L33 voltage */
+	CHECK(!herolte_touch_power(false) && reg[0x5c] == 0xee && !ht_suspend);
+	fresh(); fail_write_reg = 0x5c;                    /* L32 off fails: L33 restored */
+	CHECK(!herolte_touch_power(false) && reg[0x5d] == 0xfc && !ht_suspend);
+	fresh(); CHECK(herolte_touch_power(false));
+	fail_write_reg = 0x5d;                             /* power-on fails: stays parked */
+	CHECK(!herolte_touch_power(true) && ht_suspend);
+	fail_write_reg = -1;
+	CHECK(herolte_touch_power(true) && !ht_suspend);   /* retry works */
+	CHECK(!writes_unparked);                           /* never cut power under I2C */
+	printf(fails ? "%d FAILED\n" : "ALL PASSED\n", fails);
+	return fails != 0;
+}
+#endif

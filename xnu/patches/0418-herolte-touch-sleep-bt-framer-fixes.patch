@@ -1,0 +1,291 @@
+herolte: fix touch sleep (0417) and the H4 framer (0416)
+
+0417: did nothing on hero2lte (its APM never answers) and never re-sent
+SENSE_ON after powering the touch IC back on. Now parks the poll thread,
+switches LDO32/33 over the path each board has, and resumes sensing.
+0416: the byte after a complete packet underflowed the byte counter; add
+prototypes and list the file in bsd/conf/files so it is compiled.
+Not tested on a phone.
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,6 +110,7 @@
+ bsd/dev/herolte_touch.c			standard
+ bsd/dev/herolte_battery.c		standard
+ bsd/dev/herolte_gpu.c			standard
++bsd/dev/herolte_bt_hci.c		standard
+ bsd/dev/herolte_drop.c			standard
+ bsd/dev/herolte_wifi.c			standard
+ bsd/dev/sweet_sta.c			standard
+--- a/bsd/dev/herolte_bt_hci.c
++++ b/bsd/dev/herolte_bt_hci.c
+@@ -36,7 +36,7 @@
+ #include <sys/systm.h>
+ #include <kern/debug.h>
+ 
+-#define HBT_PKT_MAX        1028u   /* 4-byte max header + 1024-byte max HCI payload */
++#define HBT_PKT_MAX        1029u   /* type byte + 4-byte max header + 1024-byte max payload */
+ 
+ enum {
+ 	HBT_TYPE_COMMAND = 0x01,
+@@ -49,6 +49,7 @@
+ 	HBT_ST_TYPE = 0,    /* waiting for the 1-byte packet-type indicator */
+ 	HBT_ST_HDR,         /* waiting for the rest of the fixed header */
+ 	HBT_ST_BODY,        /* waiting for the variable-length payload */
++	HBT_ST_DONE,        /* a complete packet is in buf; the next byte starts over */
+ };
+ 
+ struct herolte_bt_hci_framer {
+@@ -59,6 +60,10 @@
+ 	uint8_t  type;          /* HBT_TYPE_* once known */
+ };
+ 
++void herolte_bt_hci_framer_init(struct herolte_bt_hci_framer *f);
++int herolte_bt_hci_framer_feed(struct herolte_bt_hci_framer *f, uint8_t byte);
++void herolte_bt_hci_framer_reset(struct herolte_bt_hci_framer *f);
++
+ /* Fixed-header byte count (after the type byte) per packet type, and the
+  * byte offset within that fixed header holding the final payload-length
+  * field -- 1 byte for COMMAND/EVENT/SCO, 2 bytes (little-endian) for ACL. */
+@@ -103,7 +108,7 @@
+ int
+ herolte_bt_hci_framer_feed(struct herolte_bt_hci_framer *f, uint8_t byte)
+ {
+-	if (f->have >= HBT_PKT_MAX) {
++	if (f->state == HBT_ST_DONE || f->have >= HBT_PKT_MAX) {
+ 		herolte_bt_hci_framer_init(f);
+ 	}
+ 
+@@ -146,6 +151,7 @@
+ 			return 0;
+ 		}
+ 		if (paylen == 0) {
++			f->state = HBT_ST_DONE;
+ 			return 1;   /* complete already, e.g. a zero-length event */
+ 		}
+ 		f->state = HBT_ST_BODY;
+@@ -157,6 +163,7 @@
+ 		if (--f->need > 0) {
+ 			return 0;
+ 		}
++		f->state = HBT_ST_DONE;
+ 		return 1;   /* payload just completed: whole packet is in f->buf */
+ 	}
+ }
+--- a/bsd/dev/herolte_touch.c
++++ b/bsd/dev/herolte_touch.c
+@@ -515,47 +515,6 @@
+ 	return apm_ready && apm_pmic_write(0x26, value);
+ }
+ 
+-/*
+- * (0417) For herolte_gpu.c's screen-off thread: power tsp_io/tsp_avdd
+- * (LDO32/LDO33) down when the screen has been off for a while, and back up
+- * before it comes back on. Same register addresses and ENABLE bit (0xc0)
+- * apm_touch_power_on() already proves safe below -- no new register is
+- * guessed here. Power-down order (LDO33 then LDO32) is the reverse of the
+- * proven power-up order (LDO32 then LDO33), the usual convention for
+- * tearing down a supply pair in the opposite order they were brought up,
+- * even though both LDOs here have no documented ordering dependency on
+- * each other. Refused (returns false, writes nothing) until the touch
+- * thread has started the APM, same guard as every other APM accessor here.
+- */
+-bool herolte_apm_touch_power(bool on);
+-bool
+-herolte_apm_touch_power(bool on)
+-{
+-	uint8_t l32 = 0, l33 = 0;
+-
+-	if (!apm_ready || !apm_pmic_read(S2MPS16_L32CTRL, &l32) ||
+-	    !apm_pmic_read(S2MPS16_L33CTRL, &l33)) {
+-		return false;
+-	}
+-	if (on) {
+-		if (!(l32 & S2MPS16_ENABLE) && !apm_pmic_write(S2MPS16_L32CTRL, l32 | S2MPS16_ENABLE)) {
+-			return false;
+-		}
+-		delay(1000);
+-		if (!(l33 & S2MPS16_ENABLE) && !apm_pmic_write(S2MPS16_L33CTRL, l33 | S2MPS16_ENABLE)) {
+-			return false;
+-		}
+-	} else {
+-		if ((l33 & S2MPS16_ENABLE) && !apm_pmic_write(S2MPS16_L33CTRL, l33 & ~S2MPS16_ENABLE)) {
+-			return false;
+-		}
+-		if ((l32 & S2MPS16_ENABLE) && !apm_pmic_write(S2MPS16_L32CTRL, l32 & ~S2MPS16_ENABLE)) {
+-			return false;
+-		}
+-	}
+-	return true;
+-}
+-
+ /* Switch on tsp_io (LDO32) then tsp_avdd (LDO33) via the APM. */
+ static bool
+ apm_touch_power_on(void)
+@@ -820,6 +779,80 @@
+ 	return ok;
+ }
+ 
++/*
++ * (0418) Touch IC supply off while the screen is off (herotouchsleep=1).
++ * The poll thread is parked first so no I2C runs against an unpowered chip,
++ * and it re-issues SENSE_ON after power returns: the IC boots idle.
++ * herolte reaches the S2MPS16 through the APM mailbox; hero2lte's APM never
++ * answers, so it uses the standard HSI2C path. Not tested on a phone.
++ */
++/* herotouchsleep-begin */
++static volatile bool ht_sensing;        /* the thread reached its poll loop */
++static volatile bool ht_suspend;        /* asks the thread to stop I2C */
++static volatile bool ht_parked;         /* the thread has stopped */
++static bool ht_std_pmic;                /* hero2lte */
++
++/* Set or clear one LDO's enable bits; refuses an unexpected voltage selector. */
++static bool
++ht_ldo_set(uint8_t reg, uint8_t sel, bool on)
++{
++	uint8_t v = 0, nv;
++
++	if (ht_std_pmic ? !herolte_std_pmic_read(reg, &v) : !herolte_apm_pmic_read(reg, &v)) {
++		return false;
++	}
++	if ((v & 0x3fu) != sel) {
++		return false;
++	}
++	nv = (uint8_t)(on ? (v | S2MPS16_ENABLE) : (v & ~S2MPS16_ENABLE));
++	if (nv == v) {
++		return true;
++	}
++	return ht_std_pmic ? herolte_std_pmic_write(reg, nv) : herolte_apm_pmic_write(reg, nv);
++}
++
++static bool
++ht_supply_on(void)
++{
++	if (!ht_ldo_set(S2MPS16_L32CTRL, S2MPS16_SEL_1V85, true)) {
++		return false;
++	}
++	delay(1000);
++	return ht_ldo_set(S2MPS16_L33CTRL, S2MPS16_SEL_3V3, true);
++}
++
++bool herolte_touch_power(bool on);
++bool
++herolte_touch_power(bool on)
++{
++	if (!ht_sensing) {
++		return false;
++	}
++	if (on) {
++		if (!ht_supply_on()) {
++			return false;       /* stays parked; the caller retries */
++		}
++		ht_suspend = false;
++		return true;
++	}
++	ht_suspend = true;
++	for (unsigned n = 0; n < 100 && !ht_parked; n++) {
++		ht_msleep(10);
++	}
++	if (!ht_parked) {
++		ht_suspend = false;
++		return false;
++	}
++	if (ht_ldo_set(S2MPS16_L33CTRL, S2MPS16_SEL_3V3, false) &&
++	    ht_ldo_set(S2MPS16_L32CTRL, S2MPS16_SEL_1V85, false)) {
++		return true;
++	}
++	(void)ht_supply_on();           /* half off: put it back */
++	ht_suspend = false;
++	return false;
++}
++/* herotouchsleep-end */
++
+ static unsigned ht_moves, ht_retries, ht_lost;
+ 
+ /*
+@@ -911,6 +944,24 @@
+ 	return true;
+ }
+ 
++/* After a power cycle: wait for the IC to boot, then turn sensing back on. */
++static void
++ht_resume(unsigned *lines)
++{
++	ht_msleep(70);
++	ht_bus_init();
++	for (unsigned attempt = 0; attempt < 5; attempt++) {
++		for (unsigned n = 0; n < 32 && ht_event(lines); n++) {
++		}
++		if (ht_cmd(SEC_TS_CMD_SENSE_ON)) {
++			printf("HEROLTE TOUCH: resumed\n");
++			return;
++		}
++		ht_msleep(50);
++	}
++	printf("HEROLTE TOUCH: SENSE_ON after power-on failed\n");
++}
++
+ static void
+ ht_thread(__unused void *arg, __unused wait_result_t wr)
+ {
+@@ -933,6 +984,7 @@
+ 	int mode = 1;
+ 	PE_parse_boot_argn("herotouch", &mode, sizeof(mode));
+ 	if (mode >= 3) {
++		ht_std_pmic = true;
+ 		/*
+ 		 * hero2lte / G935FXXS8ETCM: S-Boot leaves tsp_io/tsp_avdd on and
+ 		 * the sec_ts at 0x48 already booted (TWRP and Linux use it).
+@@ -1035,7 +1087,18 @@
+ 	printf("HEROLTE TOUCH: sensing, INT=%d; polling every 5 ms\n", ht_int_low());
+ 
+ 	unsigned failures = 0, ticks = 0, last_moves = 0, last_retries = 0, last_lost = 0;
++	ht_sensing = true;
+ 	for (;;) {
++		if (ht_suspend) {
++			ht_release_all();
++			ht_parked = true;
++			while (ht_suspend) {
++				ht_msleep(20);
++			}
++			ht_parked = false;
++			ht_resume(&lines);
++			failures = 0;
++		}
+ 		/* Every ~10 s with activity: movement events and I2C recoveries. */
+ 		if (++ticks % 2000 == 0 && (ht_moves != last_moves || ht_retries != last_retries ||
+ 		    ht_lost != last_lost)) {
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -185,7 +185,7 @@
+ extern bool herolte_std_pmic_read(uint8_t reg, uint8_t *value);
+ extern bool herolte_apm_pmic_read(uint8_t reg, uint8_t *value);   /* herolte (0408): read-only Apollo cluster log */
+ extern bool herolte_std_pmic_write(uint8_t reg, uint8_t value);
+-extern bool herolte_apm_touch_power(bool on);   /* herolte_touch.c (0417): tsp_io/tsp_avdd LDO32/33 */
++extern bool herolte_touch_power(bool on);       /* herolte_touch.c (0418): tsp_io/tsp_avdd LDO32/33 */
+ 
+ static void
+ hg_pmic_dump(void)
+@@ -3174,6 +3174,7 @@
+ 	int top = -1000, seen_max = -1000;
+ 	uint32_t touchsleep = 0;
+ 	bool touch_off = false;            /* (0417) current commanded state, edge-detected below */
++	uint32_t touch_fails = 0;          /* (0418) failures logged, capped */
+ 	PE_parse_boot_argn("herotouchsleep", &touchsleep, sizeof(touchsleep));
+ 	for (;;) {
+ 		hg_msleep(period_ms);
+@@ -3270,11 +3271,11 @@
+ 		 * it before it is boot-tested.
+ 		 */
+ 		if (touchsleep && screen_off != touch_off) {
+-			if (herolte_apm_touch_power(!screen_off)) {
++			if (herolte_touch_power(!screen_off)) {
+ 				touch_off = screen_off;
+ 				printf("HEROLTE POWER: touch IC %s\n", screen_off ? "off" : "on");
+-			} else {
+-				printf("HEROLTE POWER: touch IC %s failed (APM not ready?)\n", screen_off ? "off" : "on");
++			} else if (touch_fails++ < 4) {
++				printf("HEROLTE POWER: touch IC power change failed\n");
+ 			}
+ 		}
+ 		uint64_t since = 0;
