@@ -1,0 +1,22 @@
+herolte: leave /dev/hakios-mic off by default (herolte_mic=1 to make it)
+
+The device only returns silence, and speaker output from iOS stopped working
+around when it appeared (0393). Cause not confirmed; not tested on a phone.
+
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -3890,12 +3890,12 @@
+ 		 * herolte_mic=0: skip making the device, to test whether that is the cause, without losing the mic work
+ 		 * if it is not. Default stays on (unchanged behavior) until this is confirmed either way.
+ 		 */
+-		uint32_t mic_on = 1;
++		uint32_t mic_on = 0;   /* (0420) off: it only returns silence so far */
+ 		PE_parse_boot_argn("herolte_mic", &mic_on, sizeof(mic_on));
+ 		if (mic_on) {
+ 			hm_dev_make();
+ 		} else {
+-			printf("HEROLTE AUDIO: /dev/hakios-mic skipped (herolte_mic=0)\n");
++			printf("HEROLTE AUDIO: /dev/hakios-mic skipped (herolte_mic=1 makes it)\n");
+ 		}
+ 		herolte_haptic_start();
+ 	}
