@@ -66,7 +66,7 @@ def analyze(ll):
         if not m:
             continue
         for ref in re.findall(r'!(\d+)', m.group(1)):
-            nm = re.search(r'^!%s = !\{ptr @([\w.$]+)|^!%s = !\{[^@]*@([\w.$]+)' % (ref, ref), ll, re.M)
+            nm = re.search(r'^!%s = !\{ptr @([\w.$]+)|^!%s = !\{[^@\n]*@([\w.$]+)' % (ref, ref), ll, re.M)
             if nm:
                 info["entry_points"].append({"kind": kind, "name": nm.group(1) or nm.group(2)})
     names = set(re.findall(r'@(air\.[\w.]+)', ll))

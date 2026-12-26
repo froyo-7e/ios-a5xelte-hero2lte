@@ -25,7 +25,7 @@ define <4 x float> @vert_main(<4 x float> %p) {
 !1 = !{ptr @vert_main}
 LL
 llvm-as $T/frag.ll -o $T/frag.bc; llvm-as $T/vert.ll -o $T/vert.bc
-{ printf 'MTLBxxxxxxxxxxxx'; head -c 37 /dev/zero; cat $T/frag.bc; head -c 11 /dev/zero; cat $T/vert.bc; } > $T/fake.metallib
+{ printf 'MTLBxxxxxxxxxxxx'; head -c 37 /dev/zero; cat $T/frag.bc; head -c 11 /dev/zero; cat $T/vert.bc; printf 'TRAILINGJUNK!'; head -c 30 /dev/zero; } > $T/fake.metallib
 OUT=$(python3 ../air_inspect.py $T/fake.metallib)
 echo "$OUT"
 echo "$OUT" | grep -q "entry: fragment frag_main"
