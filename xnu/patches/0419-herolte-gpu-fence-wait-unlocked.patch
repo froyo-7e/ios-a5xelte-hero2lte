@@ -1,0 +1,31 @@
+herolte: do not sleep holding hg_mtx in herolte_gpu_wait_fence()
+
+A wait for a not yet completed seq blocked the submit that would complete it,
+stalling the GPU for the full 200 ms. Not tested on a phone.
+
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2722,13 +2722,19 @@
+ 	if (hg_up_state != 1) {
+ 		return 1;
+ 	}
+-	lck_mtx_lock(hg_mtx);
+-	while (hg_seq < seq && waited < 200000) {
++	/* (0419) never sleep holding hg_mtx: hg_seq only advances under it, so a
++	 * sleeper that kept it would block the very job it waits for. */
++	uint64_t got;
++	for (;;) {
++		lck_mtx_lock(hg_mtx);
++		got = hg_seq;
++		lck_mtx_unlock(hg_mtx);
++		if (got >= seq || waited >= 200000) {
++			break;
++		}
+ 		hg_usleep(50);
+ 		waited = hg_us_since(start);
+ 	}
+-	uint64_t got = hg_seq;
+-	lck_mtx_unlock(hg_mtx);
+ 	if (us) {
+ 		*us = waited;
+ 	}

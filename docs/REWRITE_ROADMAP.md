@@ -439,3 +439,12 @@ All 0001-0418 patches apply to clean `xnu-8796.141.3` (the only skips are four
 of darwin-xnu-build's own patches). No full kernel compile yet (CI runners not
 acquiring jobs). Test on herolte and hero2lte separately with
 `herotouchsleep=1`: screen off, 10 s, screen on, check touch.
+
+### Audit of 0413 (2026-12-26): `herogpu_waitflip` is effectively a no-op
+
+`herolte_gpu_submit()` runs each job to completion before returning, so any
+fence value a client can hold is already complete, and no userland in this repo
+calls selector 10. Don't spend phone time testing `herogpu_waitflip=1`; it only
+becomes meaningful once submit is asynchronous. 0419 also stops
+`herolte_gpu_wait_fence()` sleeping with `hg_mtx` held (a wait for a future
+seq stalled the GPU for 200 ms).
