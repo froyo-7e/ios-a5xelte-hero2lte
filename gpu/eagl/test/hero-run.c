@@ -682,6 +682,29 @@ install_audio_plugin(void)
 }
 
 /*
+ * The Metal plug-in (gpu/metal, docs/herolte-metal.md M3) where Metal.framework looks for the kernel's IOAcceleratorES
+ * (MetalPluginName HeroMetal): /System/Library/Extensions/HeroMetal.bundle. It gives a device only to the processes named
+ * in DROP_DIR metal.allow, and loads the driver (DROP_DIR lib/libhakiosmetal.dylib) only for them. Installed when the
+ * drop zone's executable differs from the one there; Metal reads the bundle in each process that asks, so the next
+ * process to ask sees it.
+ */
+static void
+install_metal_plugin(void)
+{
+   struct stat from, to;
+   const char *bundle = "/System/Library/Extensions/HeroMetal.bundle";
+   const char *exe = "/System/Library/Extensions/HeroMetal.bundle/HeroMetal";
+   int have = stat(DROP_DIR "metal/HeroMetal", &from) == 0, there = stat(exe, &to) == 0;
+   herodrm_log("hero-run: Metal plug-in: drop zone %lld bytes, Extensions %lld bytes", have ? (long long)from.st_size : -1,
+               there ? (long long)to.st_size : -1);
+   if (!have || (there && to.st_size == from.st_size && to.st_mtime >= from.st_mtime))
+      return;
+   mkdir(bundle, 0755);
+   copy_plugin_file("Metal", DROP_DIR "metal/HeroMetal", exe, 0755);
+   copy_plugin_file("Metal", DROP_DIR "metal/Info.plist", "/System/Library/Extensions/HeroMetal.bundle/Info.plist", 0644);
+}
+
+/*
  * Widgets in the background (boot-0319): CalendarWidgetExtension takes two cores for the whole session, GeneralMapsWidget
  * and symptomsd one or two each, and with everything at 1000-1400% of 800% backboardd and SpringBoard miss frames
  * (4-35 fps, the stutters). Refusing CalendarWidgetExtension was worse (0315: SpringBoard kept asking for it). So they
@@ -1044,6 +1067,7 @@ main(int main_argc, char **main_argv)
       return register_apps(main_argc, main_argv);
    disable_bluetooth_audio();
    install_audio_plugin();
+   install_metal_plugin();
    reduce_transparency();
    remove_listed_apps();
    remove_ls_db_once();
