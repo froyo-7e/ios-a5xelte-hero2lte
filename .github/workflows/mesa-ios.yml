@@ -18,8 +18,8 @@ on:
 
 jobs:
   build:
-    # Intel runners: macos-14 (arm64) jobs went unacquired for hours (Oct 2026); any Xcode cross-builds this.
-    runs-on: macos-15-intel
+    # arm64: Homebrew has no bottles for Intel any more (Dec 2026), so deps built from source for an hour.
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
