@@ -18,9 +18,8 @@ on:
 
 jobs:
   build:
-    # Intel: arm64 jobs often go unacquired. Homebrew has no Intel bottles (Dec 2026), so it
-    # builds only bison from source; the other tools come from PyPI wheels.
-    runs-on: macos-15-intel
+    # Either macOS queue can leave a job unacquired (Dec 2026); switch between macos-15 and -intel.
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
