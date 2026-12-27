@@ -681,6 +681,26 @@ install_audio_plugin(void)
    copy_audio_file(DROP_DIR "audio/Info.plist", "/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver/Info.plist", 0644);
 }
 
+/* copy_audio_file for any plug-in (from wardevsa). */
+static void
+copy_plugin_file(const char *what, const char *from, const char *to, mode_t mode)
+{
+   char buffer[65536];
+   ssize_t n;
+   int in = open(from, O_RDONLY), out = in >= 0 ? open(to, O_WRONLY | O_CREAT | O_TRUNC, mode) : -1;
+   while (out >= 0 && (n = read(in, buffer, sizeof(buffer))) > 0) {
+      if (write(out, buffer, (size_t)n) != n)
+         break;
+   }
+   if (out >= 0) {
+      fchmod(out, mode);
+      close(out);
+   }
+   if (in >= 0)
+      close(in);
+   herodrm_log("hero-run: %s plug-in: %s: %s", what, to, out >= 0 ? "put" : "not put");
+}
+
 /*
  * The Metal plug-in (gpu/metal, docs/herolte-metal.md M3) where Metal.framework looks for the kernel's IOAcceleratorES
  * (MetalPluginName HeroMetal): /System/Library/Extensions/HeroMetal.bundle. It gives a device only to the processes named
