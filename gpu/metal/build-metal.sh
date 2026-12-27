@@ -74,6 +74,8 @@ cat > "$OUT/metal/Info.plist" <<'PLIST'
 </plist>
 PLIST
 $CC -o "$OUT/hero_mtl_test" "$HERE/hero-mtl-test.m" -framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework QuartzCore -framework CoreGraphics -lobjc -Wl,-rpath,/private/var/herolte/lib
+# our test shaders for iOS 16 (no Apple library needed)
+xcrun --sdk iphoneos metal -mios-version-min=16.0 -o "$OUT/metal/test.metallib" "$HERE/hero-test.metal"
 # signed on its own: next to its Info.plist codesign would take out/metal for a bundle (and add _CodeSignature/)
 codesign -s - -f "$T/HeroMetal"
 cp "$T/HeroMetal" "$OUT/metal/HeroMetal"

@@ -18,6 +18,7 @@
 #include <objc/runtime.h>
 #include <stdio.h>
 #include <time.h>
+#include <unistd.h>
 
 static double
 now(void)
@@ -184,6 +185,10 @@ main(int argc, char **argv)
 	@autoreleasepool {
 		const char *path = argc > 1 ? argv[1] :
 		    "/System/Library/ExtensionKit/Extensions/MercuryPosterExtension.appex/default.metallib";
+		/* iOS 16 has no MercuryPoster: our own library (hero-test.metal), with its own expected pixels */
+		bool ours = argc <= 1 && access(path, R_OK) != 0;
+		if (ours)
+			path = "/private/var/herolte/metal/test.metallib";
 		double t0 = now();
 		id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
 		printf("hero_mtl_test: MTLCreateSystemDefaultDevice: %s (%s) in %.2f s\n",
@@ -298,10 +303,12 @@ main(int argc, char **argv)
 			clear += px[i] == 0x80604020u;
 		printf("hero_mtl_test: %u of 1024 pixels still the clear colour\n", clear);
 		static const unsigned at[4][2] = { { 0, 0 }, { 16, 16 }, { 8, 24 }, { 31, 31 } };
-		static const uint32_t want[4] = { 0xff7f0909u, 0xff808778u, 0xff80c74au, 0xff80f60au };
+		static const uint32_t apple[4] = { 0xff7f0909u, 0xff808778u, 0xff80c74au, 0xff80f60au };
+		static const uint32_t own[4] = { 0xff870808u, 0xff878787u, 0xff87c748u, 0xff87f7f7u };
+		const uint32_t *want = ours ? own : apple;
 		for (int k = 0; k < 4; k++) {
 			uint32_t v = px[at[k][1] * 32 + at[k][0]];
-			printf("hero_mtl_test:   (%u,%u) = %08x (hero_metal_test drew %08x)%s\n", at[k][0], at[k][1], v, want[k],
+			printf("hero_mtl_test:   (%u,%u) = %08x (expected %08x)%s\n", at[k][0], at[k][1], v, want[k],
 			       v == want[k] ? "" : " DIFFERENT");
 		}
 		surface_tests(dev, lib, q, t2d, t3d);
