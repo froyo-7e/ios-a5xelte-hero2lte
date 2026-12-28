@@ -1,0 +1,108 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# build-driver.sh: build-metal.sh of wardevsa/ios-a5xelte (herolte-ios27) cut down to what does not depend on iOS 27:
+# the T880 driver (libmali_metal.dylib) and its direct test (mmtest). No Metal.framework plug-in.
+# build-metal.sh SCION_CHECKOUT WORK OUT : Metal for the Galaxy S7's iOS 27.2.1 (Mali-T880, Midgard):
+#   OUT/StarbiteMetal.bundle   Scion's frontend (tools/ios27/metal2), with no metal2vulkan and no PanVK (it has no Midgard), and
+#                              libmali_metal.dylib: Scion's mali-metal with mali-metal-v5.patch, on Mesa 26.2.6's Panfrost
+#                              libraries for arch 5 with mesa26-midgard-metal.patch, over the kernel's HeroGPU (gpu/mesa/herodrm.c)
+#   OUT/mmtest                 mali-metal's test program: a clear and a triangle, compared with the picture a processor makes
+#   OUT/mtl27test              the same through Metal.framework: the device, a clear, a surface, shaders of the system's own
+# Our source, Scion's and Mesa's; the iPhoneOS SDK is linked against, nothing of Apple's is copied.
+set -euo pipefail
+S0=$(cd "$1" && pwd); W=$(mkdir -p "$2" && cd "$2" && pwd); OUT=$(mkdir -p "$3" && cd "$3" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd); G=$HERE/..; S=$W/scion
+: "${DEVELOPER_DIR:?}"; export DEVELOPER_DIR
+CC="xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0"
+MS=$W/build/mesa; MB=$MS/build-vk26; mkdir -p "$MS" "$W/stage" "$W/sym"
+# --- the sources, on a copy
+rm -rf "$S"; mkdir -p "$S/tools/ios27" "$S/tools/mesa"
+cp -R "$S0"/{mali-metal,native-metal} "$S/"
+cp -R "$S0/tools/mesa/air" "$S/tools/mesa/"
+mkdir -p "$S/drivers/gpu"; cp -R "$S0/drivers/gpu/mali" "$S/drivers/gpu/"   # (hakios.mali_va.h, the fake GPU's addresses)
+cp -R "$S0"/tools/ios27/{metal,metal2,mesa-ios} "$S/tools/ios27/"
+(cd "$S" && patch -s -p1 < "$HERE/mali-metal-v5.patch")
+# what lists the programs, their environment and the shader cache: where the kernel's drop zone can write
+grep -rlE '/var/local/(mtl2-|m2v-)' "$S/tools/ios27/metal2" "$S/tools/ios27/metal" "$S/native-metal" "$S/mali-metal/src" |
+	xargs sed -i '' -E 's#(/private)?/var/local/(mtl2-|m2v-)#/private/var/herolte/\2#g'
+# the driver switch builds its names from NMD_VAR (below: the first build looked for its list in /var/local and had no device); the log
+# goes where the compositor may write; and the compositor has a device only while state/metal is there (sbca, below, reads the same)
+python3 - "$S/tools/ios27/metal2/HotMetal2.mm" <<'PY'
+import sys
+p = sys.argv[1]; t = open(p).read()
+a = '"/var/local/mtl2.log"'; assert t.count(a) >= 2
+t = t.replace(a, '"/private/var/herolte/state/mtl2.log"')
+b = '\treturn mtl2_clients_listed('; assert t.count(b) == 1
+t = t.replace(b, '\tif (!strcmp(getprogname(), "backboardd") && access("/private/var/herolte/state/metal", F_OK) != 0)\n\t\treturn false;\n' + b)
+open(p, 'w').write(t)
+PY
+# --- Mesa 26.2.6 as the host bench has it, for the phone
+SHA=$(sed -n 's/^MESA_SHA256=\([0-9a-f]*\)$/\1/p' "$S/tools/ios27/metal/mk-panvk27.sh")
+PATCHES=$(sed -n '/^PATCHES="/,/"$/p' "$S/tools/ios27/metal/mk-panvk27.sh" | sed -e 's/^PATCHES="//' -e 's/"$//' | tr '\n\t' '  ')
+T=$MS/mesa-26.2.6.tar.xz; M=$MS/mesa-26.2.6
+[ -f "$T" ] || curl -sL --fail -o "$T" https://archive.mesa3d.org/mesa-26.2.6.tar.xz
+echo "$SHA  $T" | shasum -a 256 -c -
+rm -rf "$M"; tar xJf "$T" -C "$MS"
+for p in $PATCHES; do patch -s -p1 -d "$M" < "$S/tools/ios27/mesa-ios/$p.patch"; done
+patch -s -p1 -d "$M" < "$HERE/mesa26-midgard-metal.patch"
+rm -rf "$M/src/starbite-drm"; cp -R "$S/tools/ios27/mesa-ios/starbite-drm" "$M/src/starbite-drm"
+SDK=$(xcrun --sdk iphoneos --show-sdk-path); BIN=$(dirname "$(xcrun --sdk iphoneos -f clang)")
+cat > "$MS/ios.ini" <<EOF
+[binaries]
+c = ['$BIN/clang']
+cpp = ['$BIN/clang++']
+objc = ['$BIN/clang']
+ar = '$BIN/ar'
+strip = '$BIN/strip'
+[built-in options]
+c_args = ['-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0', '-I$M/src/starbite-drm']
+cpp_args = ['-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0', '-I$M/src/starbite-drm']
+c_link_args = ['-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0']
+cpp_link_args = ['-arch', 'arm64', '-isysroot', '$SDK', '-miphoneos-version-min=16.0']
+[host_machine]
+system = 'darwin'
+subsystem = 'ios'
+kernel = 'xnu'
+cpu_family = 'aarch64'
+cpu = 'arm64'
+endian = 'little'
+EOF
+# Mesa's OpenCL tools make shaders of its own for Vulkan and GL drivers, neither built here: stand-ins that fail if anything calls them
+mkdir -p "$W/none"; for t in mesa_clc vtn_bindgen2 panfrost_compile; do printf '#!/bin/sh\necho "$0: not here" >&2\nexit 1\n' > "$W/none/$t"; chmod +x "$W/none/$t"; done
+export PATH=$W/none:$PATH
+# softpipe is configured, never built: without a graphics driver Mesa makes NIR a stub (mali-metal/tools/mesa-host.sh)
+meson setup "$MB" "$M" --cross-file "$MS/ios.ini" --buildtype=release -Db_ndebug=true --wrap-mode=nofallback -Dplatforms= \
+	-Dgallium-drivers=softpipe -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dopengl=true -Dgles1=disabled \
+	-Dgles2=disabled -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dvalgrind=disabled -Dlibunwind=disabled \
+	-Dglvnd=disabled -Dvideo-codecs= -Dtools=panfrost -Dbuild-tests=false -Dllvm=disabled -Dshader-cache=disabled -Dlmsensors=disabled \
+	-Dprecomp-compiler=system -Dmesa-clc=system
+P=src/panfrost
+LIBS="$P/lib/libpan-arch-v5.a $P/lib/libpan-arch-v6.a $P/lib/libpan-format-v5.a $P/lib/libpan-format-v6.a $P/lib/libpanfrost_lib.a
+$P/compiler/bifrost/libpanfrost_bifrost.a $P/compiler/midgard/libpanfrost_midgard.a $P/compiler/libpanfrost_compiler.a
+$P/compiler/bifrost/libpanfrost_bifrost_disasm.a $P/compiler/bifrost/valhall/libpanfrost_valhall_disasm.a
+$P/compiler/midgard/libpanfrost_midgard_disasm.a $P/genxml/libpanfrost_decode.a $P/genxml/libpandecode-arch-v5.a
+$P/genxml/libpandecode-arch-v6.a $P/model/libpanfrost_model_lib.a $P/shared/libpanfrost_shared.a src/compiler/nir/libnir.a
+src/compiler/libcompiler.a src/util/libmesa_util.a src/util/blake3/libblake3.a src/c11/impl/libmesa_util_c11.a"
+# shellcheck disable=SC2086
+ninja -C "$MB" $LIBS
+# --- mali-metal: Scion's own recipe, for arch 5 and our kernel client; its test shaders assembled beforehand (bc/)
+python3 - "$S/tools/ios27/metal2/mk-mmtest.sh" "$G/mesa/herodrm.c" <<'PY'
+import sys
+p, shim = sys.argv[1:]; t = open(p).read()
+def r(a, b):
+    global t
+    assert t.count(a) == 1, (t.count(a), a); t = t.replace(a, b)
+r('-Wall -Werror -Wno-unused-function -DPAN_ARCH=6 ', '-Wall -Wno-unused-function -DPAN_ARCH=5 -DMM_HERODRM ')
+r('src/panfrost/lib/libpan-arch-v6.a src/panfrost/lib/libpan-format-v6.a', 'src/panfrost/lib/libpan-arch-v5.a src/panfrost/lib/libpan-format-v5.a src/panfrost/lib/libpan-format-v6.a')
+r('src/panfrost/genxml/libpandecode-arch-v6.a', 'src/panfrost/genxml/libpandecode-arch-v5.a src/panfrost/genxml/libpandecode-arch-v6.a')
+r('for f in starbite_drm starbite_diag; do\n', 'for f in herodrm; do\n')
+r('compile "$DRM/$f.c" "$O/$f.o" -O2 -g -Wall -I$DRM $MESA_CFLAGS', 'compile "%s" "$O/$f.o" -O2 -g -Wall -I$DRM $MESA_CFLAGS' % shim)
+open(p, 'w').write(t)
+PY
+printf '#!/bin/sh\nexec cp "%s/bc/$(basename "$1" .ll).bc" "$3"\n' "$HERE" > "$W/llvm-as"; chmod +x "$W/llvm-as"
+W=$W SB=$S LLVM_AS=$W/llvm-as TARGETS="mmtest dylib" sh "$S/tools/ios27/metal2/mk-mmtest.sh"
+# --- only the driver and its test
+codesign -f -s - "$W/stage/libmali_metal.dylib" "$W/stage/mmtest"
+for f in "$W/stage/libmali_metal.dylib" "$W/stage/mmtest"; do test "$(lipo -archs "$f")" = arm64; otool -L "$f"; done
+cp "$W/stage/libmali_metal.dylib" "$W/stage/mmtest" "$OUT/"
+(cd "$OUT" && shasum -a 256 libmali_metal.dylib mmtest | tee SHA256SUMS)
