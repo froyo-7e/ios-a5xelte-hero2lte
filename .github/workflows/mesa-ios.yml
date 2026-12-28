@@ -19,7 +19,7 @@ on:
 jobs:
   build:
     # Either macOS queue can leave a job unacquired (Dec 2026); switch between macos-15 and -intel.
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
