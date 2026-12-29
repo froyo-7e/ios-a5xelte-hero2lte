@@ -1,0 +1,73 @@
+herolte: fast charging backs off when the battery reaches 39.0 C (with herochgafc=1). Untested.
+
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -446,6 +446,25 @@
+ 	return false;
+ }
+ 
++/* (0424) The battery: no 9 V and a lower input limit from 39.0 C, until it is back under 37.0 C. */
++#define AFC_BATT_HOT            390             /* tenths of a degree */
++#define AFC_BATT_COOL           370
++#define AFC_HOT_ILIM_MA         1000
++
++static bool afc_batt_hot;
++
++/* The gauge's TEMP 0x08 (0330): signed, 1/256 degree. False: no usable reading. */
++static bool
++afc_batt_temp(int *tenths)
++{
++	uint16_t raw;
++	if (!fg_word(0x08, &raw) || raw == 0xffffu || raw == 0) {
++		return false;
++	}
++	*tenths = (int16_t)raw * 10 / 256;
++	return *tenths > -200 && *tenths < 800;
++}
++
+ /* Called with each charger poll. Returns true while the adapter is at 9 V. */
+ static bool
+ afc_poll(int soc)
+@@ -471,11 +490,25 @@
+ 		return false;
+ 	}
+ 	bool known = soc > -1000;
++	int batt = 0;
++	bool batt_known = afc_batt_temp(&batt);
++	if (batt_known && batt >= AFC_BATT_HOT && !afc_batt_hot) {
++		afc_batt_hot = true;
++		printf("HEROLTE AFC: battery %d.%d C, slowing down\n", batt / 10, batt % 10);
++	} else if (batt_known && batt < AFC_BATT_COOL && afc_batt_hot) {
++		afc_batt_hot = false;
++		printf("HEROLTE AFC: battery %d.%d C, full speed again\n", batt / 10, batt % 10);
++	}
++	if (state == 1 && (afc_batt_hot || !batt_known)) {
++		afc_off();
++		state = 0;              /* asks again once cool */
++	}
+ 	if (state == 1 && known && soc >= AFC_HOT_C) {
+ 		afc_off();
+ 		state = -1;
+ 		printf("HEROLTE AFC: SoC %d C, back to 5 V\n", soc);
+-	} else if (state == 0 && known && soc < AFC_HOT_C && afc_plain_charger()) {
++	} else if (state == 0 && known && soc < AFC_HOT_C && batt_known && !afc_batt_hot && afc_plain_charger()) {
++		printf("HEROLTE AFC: battery %d.%d C, asking for 9 V\n", batt / 10, batt % 10);
+ 		state = afc_request_9v() ? 1 : -1;
+ 	}
+ 	herolte_fastcharge = state == 1;
+@@ -604,8 +637,12 @@
+ 	/* (0422) At 9 V the input limit is the adapter's 1.67 A; back on 5 V, herochgma's again. */
+ 	static bool was_9v;
+ 	bool at_9v = afc_poll(soc);
+-	uint8_t want9 = (uint8_t)((at_9v ? AFC_ILIM_MA : ilim_ma) / 33);
+-	if (was_9v && !at_9v && ilim_ma > 0 && (c9 & 0x7fu) > want9) {
++	int limit = at_9v ? AFC_ILIM_MA : ilim_ma;
++	if (afc_batt_hot && limit > AFC_HOT_ILIM_MA) {
++		limit = AFC_HOT_ILIM_MA;
++	}
++	uint8_t want9 = (uint8_t)(limit / 33);
++	if ((afc_batt_hot || (was_9v && !at_9v)) && ilim_ma > 0 && (c9 & 0x7fu) > want9) {
+ 		(void)chg_write(CHG_CNFG_09, (uint8_t)((c9 & 0x80u) | want9));
+ 	}
+ 	was_9v = at_9v;
