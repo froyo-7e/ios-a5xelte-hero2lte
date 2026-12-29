@@ -14,6 +14,7 @@ on:
       - "gpu/metal/**"
       - "gpu/eagl/**"
       - "gpu/hakios-gl/**"
+      - "gpu/hakios-audio/**"
       - ".github/workflows/mesa-ios.yml"
 
 jobs:

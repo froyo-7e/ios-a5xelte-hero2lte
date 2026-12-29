@@ -15,6 +15,7 @@
 #include <sys/sysctl.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <objc/message.h>
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
@@ -1042,6 +1043,43 @@ haptics_engine_probe(void)
    ((void (*)(id, SEL, id))objc_msgSend)(engine, sel_registerName("stopWithCompletionHandler:"), NULL);
 }
 
+/* Half a second of square wave straight to the kernel's motor node, past iOS: felt = the node and the motor work. */
+static void
+haptics_direct_probe(void)
+{
+   int fd = open("/dev/hakios-haptic", O_WRONLY | O_NONBLOCK);
+   if (fd < 0) {
+      herodrm_log("hero-run: haptics: direct: no /dev/hakios-haptic (%s)", strerror(errno));
+      return;
+   }
+   int16_t samples[480];
+   for (unsigned i = 0; i < 480; i++)
+      samples[i] = (i / 40) & 1 ? 20000 : -20000;
+   herodrm_log("hero-run: haptics: direct: half a second to the motor node now");
+   int failed = 0;
+   for (int i = 0; i < 50; i++) {
+      if (write(fd, samples, sizeof(samples)) < 0)
+         failed++;
+      usleep(10000);
+   }
+   close(fd);
+   herodrm_log("hero-run: haptics: direct: done, %d of 50 writes failed", failed);
+}
+
+/* SpringBoard's ringer switch (1 ring, 0 silent): until it says 1, system sounds may be played in silence. */
+static void
+haptics_ringer_log(void)
+{
+   uint64_t state = 0;
+   int token;
+   if (notify_register_check("com.apple.springboard.ringerstate", &token) != NOTIFY_STATUS_OK)
+      return;
+   for (int i = 0; i < 60 && (notify_get_state(token, &state) != NOTIFY_STATUS_OK || !state); i++)
+      sleep(1);
+   herodrm_log("hero-run: haptics: the ringer is %s", state ? "on" : "off (or SpringBoard never said)");
+   notify_cancel(token);
+}
+
 static void *
 haptics_probe(__unused void *unused)
 {
@@ -1067,12 +1105,17 @@ haptics_probe(__unused void *unused)
       CFRelease(key);
       herodrm_log("hero-run: haptics: MobileGestalt %s = %s", keys[i], text);
    }
+   haptics_direct_probe();
+   sleep(3);
+   haptics_ringer_log();
    haptics_engine_probe();
    void *at = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
    void (*play)(uint32_t) = at ? (void (*)(uint32_t))dlsym(at, "AudioServicesPlaySystemSound") : NULL;
-   for (int i = 0; play && i < 3; i++) {
-      herodrm_log("hero-run: haptics: the system's vibration (4095), %d of 3", i + 1);
-      play(4095);
+   /* peek, pop, "nope" (the system's haptic feedbacks), then the ringer's vibration */
+   static const uint32_t sounds[] = { 1519, 1520, 1521, 4095, 4095 };
+   for (unsigned i = 0; play && i < sizeof(sounds) / sizeof(sounds[0]); i++) {
+      herodrm_log("hero-run: haptics: system sound %u", sounds[i]);
+      play(sounds[i]);
       sleep(3);
    }
    if (!play)
