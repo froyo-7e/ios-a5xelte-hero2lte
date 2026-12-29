@@ -1,14 +1,15 @@
-herolte: Samsung adaptive fast charging (9 V 1.67 A), boot-arg herochgafc=1, off by default. Untested.
+herolte: fast charging at 9 V (Samsung AFC, else Quick Charge 2.0), boot-arg herochgafc=1, off by default. Untested.
 
 diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
 --- a/bsd/dev/herolte_battery.c
 +++ b/bsd/dev/herolte_battery.c
-@@ -261,6 +261,193 @@
+@@ -261,6 +261,220 @@
  	return ok;
  }
  
 +/*
-+ * (0422) Samsung Adaptive Fast Charging, 9 V 1.67 A: boot-arg herochgafc=1, OFF by default, never run on a phone.
++ * (0422) Fast charging at 9 V, Samsung AFC or else Quick Charge 2.0: boot-arg herochgafc=1, OFF by default, never
++ * run on a phone.
 + * The MUIC (slave 0x25 on this bus) talks to the adapter over D+/D-. Registers, values and order are those of
 + * Samsung's GPL drivers/muic/max77854-muic-afc.c (8890 kernel), polled here since the MUIC's interrupt is not wired
 + * up; DTB muic: afcmode-tx 0x46. Writing 0 to HVCONTROL1/2 gives the adapter back to 5 V.
@@ -100,6 +101,28 @@ diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
 +	}
 +}
 +
++/* For an adapter that does not speak AFC: QC 2.0's 9 V levels on D+/D-, as Samsung does with its DTB's qc-hv 9. */
++static bool
++afc_request_qc_9v(void)
++{
++	uint8_t s3 = 0;
++	if (!muic_write(MUIC_HVCONTROL2, 0x03) || !muic_bits(MUIC_CTRL4, 0xc0, 0x00) ||
++	    !muic_write(MUIC_HVCONTROL1, 0x3d)) {
++		return false;
++	}
++	for (unsigned i = 0; i < 20; i++) {
++		hap_sleep_ms(100);
++		if (muic_read(MUIC_STATUS3, &s3) && ((s3 & 0x0fu) == 5u || (s3 & 0x0fu) == 6u)) {
++			(void)muic_bits(MUIC_CTRL4, 0xc0, 0x80);
++			(void)muic_bits(MUIC_HVCONTROL1, 0x20, 0x00);
++			printf("HEROLTE AFC: 9 V by Quick Charge (status3 %#x)\n", s3);
++			return true;
++		}
++	}
++	printf("HEROLTE AFC: no 9 V by Quick Charge either (status3 %#x): 5 V\n", s3);
++	return false;
++}
++
 +/* The handshake, a few seconds. True: VBUS reads 8-10 V. On false the MUIC is back as for 5 V. */
 +static bool
 +afc_request_9v(void)
@@ -134,8 +157,9 @@ diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
 +			break;
 +		}
 +		if (irq & 0x08u) {
-+			printf("HEROLTE AFC: ping refused (not AFC): 5 V\n");
-+			goto fail;
++			printf("HEROLTE AFC: ping refused (not AFC)\n");
++			pings = 0;
++			break;
 +		}
 +		unsigned vbus = s3 & 0x0fu;     /* 1, 2: 4-6 V; 5, 6: 8-10 V */
 +		if (shaken && (irq & 0x01u) && (vbus == 5u || vbus == 6u)) {
@@ -153,6 +177,9 @@ diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
 +			}
 +			(void)muic_write(MUIC_HVCONTROL2, pings > 3 ? 0x03 : 0x5b);
 +		}
++	}
++	if (pings == 0 && afc_request_qc_9v()) {
++		return true;
 +	}
 +	printf("HEROLTE AFC: no 9 V after %u pings (status3 %#x): 5 V\n", pings, s3);
 +fail:
@@ -197,7 +224,7 @@ diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
  int herolte_chg_poll(bool *external, bool *charging, bool *full);
  int
  herolte_chg_poll(bool *external, bool *charging, bool *full)
-@@ -304,7 +491,14 @@
+@@ -304,7 +518,14 @@
  		PE_parse_boot_argn("herochgma", &ilim_ma, sizeof(ilim_ma));
  		ilim_ma = ilim_ma > 2000 ? 2000 : ilim_ma;
  	}

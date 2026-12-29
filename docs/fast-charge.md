@@ -1,7 +1,7 @@
-# Fast charging (9 V 1.67 A), patch 0422 — never run on a phone
+# Fast charging (9 V), patch 0422 — never run on a phone
 
-Off unless boot-arg `herochgafc=1`. Needs an AFC ("Adaptive Fast Charging") adapter; Quick Charge-only ones are
-left at 5 V. The sequence is Samsung's (GPL `max77854-muic-afc.c`), polled. Checked only against a fake adapter
+Off unless boot-arg `herochgafc=1`. Tries Samsung AFC first, then Quick Charge 2.0 (e.g. a Redmi 33 W adapter); others stay
+at 5 V. The sequence is Samsung's (GPL `max77854-muic-afc.c`), polled. Checked only against a fake adapter
 on a computer.
 
 It asks for 9 V when the SoC is under 50 C and goes back to 5 V at 50 C or above (checked every 30 s). The battery
