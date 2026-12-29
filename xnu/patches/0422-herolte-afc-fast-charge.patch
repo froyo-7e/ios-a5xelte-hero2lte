@@ -3,7 +3,15 @@ herolte: fast charging at 9 V (Samsung AFC, else Quick Charge 2.0), boot-arg her
 diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
 --- a/bsd/dev/herolte_battery.c
 +++ b/bsd/dev/herolte_battery.c
-@@ -261,6 +261,220 @@
+@@ -14,6 +14,7 @@
+ #include <kern/clock.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <sys/sysctl.h>
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+@@ -261,6 +262,226 @@
  	return ok;
  }
  
@@ -30,6 +38,10 @@ diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
 +#define AFC_ILIM_MA             1667
 +
 +static void hap_sleep_ms(unsigned ms);
++
++/* 1 while the adapter is at 9 V: herosb's lock screen text reads it. */
++static int herolte_fastcharge;
++SYSCTL_INT(_hw, OID_AUTO, herolte_fastcharge, CTLFLAG_RD | CTLFLAG_LOCKED, &herolte_fastcharge, 0, "9 V charging");
 +
 +static bool
 +muic_read(uint8_t reg, uint8_t *value)
@@ -204,6 +216,7 @@ diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
 +		return state == 1;
 +	}
 +	if (!(s2 & 0x40u)) {                    /* no VBUS */
++		herolte_fastcharge = 0;
 +		if (state != 0) {
 +			afc_off();
 +			state = 0;
@@ -218,13 +231,14 @@ diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
 +	} else if (state == 0 && known && soc < AFC_HOT_C && afc_plain_charger()) {
 +		state = afc_request_9v() ? 1 : -1;
 +	}
++	herolte_fastcharge = state == 1;
 +	return state == 1;
 +}
 +
  int herolte_chg_poll(bool *external, bool *charging, bool *full);
  int
  herolte_chg_poll(bool *external, bool *charging, bool *full)
-@@ -304,7 +518,14 @@
+@@ -304,7 +525,14 @@
  		PE_parse_boot_argn("herochgma", &ilim_ma, sizeof(ilim_ma));
  		ilim_ma = ilim_ma > 2000 ? 2000 : ilim_ma;
  	}

@@ -8,7 +8,9 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 #define DROP_DIR "/private/var/herolte/"
@@ -222,9 +224,59 @@ report_ranges(void *unused)
    herodrm_log("herosb: %u frame rate ranges raised to 60 so far", ranges_raised);
 }
 
+/*
+ * While the kernel holds the adapter at 9 V (hw.herolte_fastcharge, patch 0422), the lock screen's "NN% Charged" reads
+ * "Fast Charge: NN%". By the text, not by a private class; English only. DROP_DIR fastcharge.off turns it off.
+ */
+static id
+fast_charge_text(id text)
+{
+   int fast = 0, percent = 0, end = 0;
+   size_t size = sizeof(fast);
+   const char *utf8 = text ? ((const char *(*)(id, SEL))objc_msgSend)(text, sel_registerName("UTF8String")) : NULL;
+   if (!utf8 || sscanf(utf8, "%d%% Charged%n", &percent, &end) != 1 || end == 0 || utf8[end] != 0)
+      return text;
+   if (sysctlbyname("hw.herolte_fastcharge", &fast, &size, NULL, 0) != 0 || !fast)
+      return text;
+   char line[40];
+   snprintf(line, sizeof(line), "Fast Charge: %d%%", percent);
+   return nsstring(line);
+}
+
+static void (*label_set_text_was)(id, SEL, id);
+static void (*legible_set_string_was)(id, SEL, id);
+
+static void
+label_set_text(id self, SEL cmd, id text)
+{
+   label_set_text_was(self, cmd, fast_charge_text(text));
+}
+
+static void
+legible_set_string(id self, SEL cmd, id text)
+{
+   legible_set_string_was(self, cmd, fast_charge_text(text));
+}
+
+static void
+name_fast_charge(void *unused)
+{
+   Class label = objc_getClass("UILabel"), legible = objc_getClass("SBUILegibilityLabel");
+   Method m = label ? class_getInstanceMethod(label, sel_registerName("setText:")) : NULL;
+   if (m)
+      label_set_text_was = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)label_set_text);
+   m = legible ? class_getInstanceMethod(legible, sel_registerName("setString:")) : NULL;
+   if (m)
+      legible_set_string_was = (void (*)(id, SEL, id))method_setImplementation(m, (IMP)legible_set_string);
+   herodrm_log("herosb: fast charge text: label %d, legibility label %d", label_set_text_was != NULL,
+      legible_set_string_was != NULL);
+}
+
 __attribute__((constructor)) static void
 herosb_start(void)
 {
+   if (access(DROP_DIR "fastcharge.off", F_OK) != 0)
+      dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, name_fast_charge);
    if (access(DROP_DIR "fps.off", F_OK) != 0) {
       raise_frame_rates();
       dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, report_ranges);
