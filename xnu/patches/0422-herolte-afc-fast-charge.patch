@@ -1,0 +1,215 @@
+herolte: Samsung adaptive fast charging (9 V 1.67 A), boot-arg herochgafc=1, off by default. Untested.
+
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -261,6 +261,193 @@
+ 	return ok;
+ }
+ 
++/*
++ * (0422) Samsung Adaptive Fast Charging, 9 V 1.67 A: boot-arg herochgafc=1, OFF by default, never run on a phone.
++ * The MUIC (slave 0x25 on this bus) talks to the adapter over D+/D-. Registers, values and order are those of
++ * Samsung's GPL drivers/muic/max77854-muic-afc.c (8890 kernel), polled here since the MUIC's interrupt is not wired
++ * up; DTB muic: afcmode-tx 0x46. Writing 0 to HVCONTROL1/2 gives the adapter back to 5 V.
++ * Limit: the battery's own thermistor is not read, only the SoC's sensors.
++ */
++#define MUIC_ADDR               0x25u
++#define MUIC_INT3               0x03
++#define MUIC_STATUS1            0x04
++#define MUIC_STATUS2            0x05
++#define MUIC_STATUS3            0x06
++#define MUIC_CTRL4              0x16
++#define MUIC_HVCONTROL1         0x17
++#define MUIC_HVCONTROL2         0x18
++#define MUIC_HVTXBYTE           0x19
++#define MUIC_HVRXBYTE1          0x1a
++#define AFC_TX_9V               0x46u
++#define AFC_HOT_C               50              /* SoC: no 9 V, or back to 5 V, from here */
++#define AFC_ILIM_MA             1667
++
++static void hap_sleep_ms(unsigned ms);
++
++static bool
++muic_read(uint8_t reg, uint8_t *value)
++{
++	lck_mtx_lock(&fg_bus_mtx);
++	fg_addr = MUIC_ADDR;
++	bool ok = fg_message(false, &reg, 1, false) && fg_message(true, value, 1, true);
++	fg_addr = FG_ADDR;
++	lck_mtx_unlock(&fg_bus_mtx);
++	return ok;
++}
++
++static bool
++muic_write(uint8_t reg, uint8_t value)
++{
++	uint8_t b[2] = { reg, value };
++	lck_mtx_lock(&fg_bus_mtx);
++	fg_addr = MUIC_ADDR;
++	bool ok = fg_message(false, b, 2, true);
++	fg_addr = FG_ADDR;
++	lck_mtx_unlock(&fg_bus_mtx);
++	return ok;
++}
++
++static bool
++muic_bits(uint8_t reg, uint8_t mask, uint8_t value)
++{
++	uint8_t v;
++	return muic_read(reg, &v) && muic_write(reg, (uint8_t)((v & ~mask) | (value & mask)));
++}
++
++static void
++afc_off(void)
++{
++	(void)muic_write(MUIC_HVCONTROL1, 0x00);
++	(void)muic_write(MUIC_HVCONTROL2, 0x00);
++}
++
++/* A dedicated charger, nothing else on the ID pin, detection over: Samsung's muic_check_dev_ta. */
++static bool
++afc_plain_charger(void)
++{
++	uint8_t s1, s2;
++	return muic_read(MUIC_STATUS1, &s1) && muic_read(MUIC_STATUS2, &s2) &&
++	       (s1 & 0x1fu) == 0x1fu && (s2 & 0x40u) && !(s2 & 0x08u) && (s2 & 0x07u) == 0x03u;
++}
++
++/* The adapter's offers read back; ours is taken from them as Samsung does. */
++static void
++afc_pick_byte(void)
++{
++	uint8_t tx = 0, rx[16] = { 0 }, pick = 0;
++	(void)muic_write(MUIC_HVCONTROL2, 0x13);
++	(void)muic_read(MUIC_HVTXBYTE, &tx);
++	for (unsigned i = 0; i < 16; i++) {
++		if (!muic_read((uint8_t)(MUIC_HVRXBYTE1 + i), &rx[i]) || rx[i] == 0) {
++			break;
++		}
++	}
++	if (rx[0] != tx) {
++		for (unsigned i = 0; i < 16 && rx[i] != 0; i++) {
++			if ((rx[i] & 0xf0u) == 0x40u && tx > pick) {
++				pick = rx[i];
++			}
++		}
++		if (pick != 0) {
++			(void)muic_write(MUIC_HVTXBYTE, pick);
++		}
++	}
++}
++
++/* The handshake, a few seconds. True: VBUS reads 8-10 V. On false the MUIC is back as for 5 V. */
++static bool
++afc_request_9v(void)
++{
++	uint8_t s3 = 0, irq = 0;
++	/* one-shot ADC, then D+ 0.6 V and D- pull-down: a fast charger answers by releasing D- */
++	if (!muic_bits(MUIC_CTRL4, 0xc0, 0x80) || !muic_bits(MUIC_HVCONTROL1, 0x20, 0x00) ||
++	    !muic_bits(MUIC_HVCONTROL1, 0x18, 0x10) || !muic_bits(MUIC_HVCONTROL1, 0x01, 0x01)) {
++		printf("HEROLTE AFC: the MUIC does not answer\n");
++		return false;
++	}
++	bool released = false;
++	for (unsigned i = 0; i < 40 && !released; i++) {
++		hap_sleep_ms(100);
++		released = i >= 12 && muic_read(MUIC_STATUS3, &s3) && !(s3 & 0x10u);
++	}
++	if (!released) {
++		printf("HEROLTE AFC: D- not released (status3 %#x): an ordinary charger, 5 V\n", s3);
++		goto fail;
++	}
++	(void)muic_read(MUIC_INT3, &irq);       /* clears what is pending */
++	if (!muic_bits(MUIC_CTRL4, 0xc0, 0x00) || !muic_bits(MUIC_HVCONTROL1, 0x20, 0x20) ||
++	    !muic_write(MUIC_HVCONTROL2, 0x02) || !muic_write(MUIC_HVCONTROL1, 0x20) ||
++	    !muic_write(MUIC_HVTXBYTE, AFC_TX_9V) || !muic_write(MUIC_HVCONTROL2, 0x1b)) {
++		goto fail;
++	}
++	unsigned pings = 0;
++	bool shaken = false;
++	for (unsigned i = 0; i < 60; i++) {
++		hap_sleep_ms(50);
++		if (!muic_read(MUIC_INT3, &irq) || !muic_read(MUIC_STATUS3, &s3)) {
++			break;
++		}
++		if (irq & 0x08u) {
++			printf("HEROLTE AFC: ping refused (not AFC): 5 V\n");
++			goto fail;
++		}
++		unsigned vbus = s3 & 0x0fu;     /* 1, 2: 4-6 V; 5, 6: 8-10 V */
++		if (shaken && (irq & 0x01u) && (vbus == 5u || vbus == 6u)) {
++			(void)muic_write(MUIC_HVCONTROL2, 0x03);
++			(void)muic_bits(MUIC_CTRL4, 0xc0, 0x80);
++			(void)muic_bits(MUIC_HVCONTROL1, 0x20, 0x00);
++			printf("HEROLTE AFC: 9 V (status3 %#x, %u pings)\n", s3, pings);
++			return true;
++		}
++		if (irq & 0x80u) {              /* the adapter's bytes have arrived */
++			pings++;
++			if (!shaken || vbus == 1u || vbus == 2u) {
++				afc_pick_byte();
++				shaken = true;
++			}
++			(void)muic_write(MUIC_HVCONTROL2, pings > 3 ? 0x03 : 0x5b);
++		}
++	}
++	printf("HEROLTE AFC: no 9 V after %u pings (status3 %#x): 5 V\n", pings, s3);
++fail:
++	afc_off();
++	return false;
++}
++
++/* Called with each charger poll. Returns true while the adapter is at 9 V. */
++static bool
++afc_poll(int soc)
++{
++	static int on = -1, state;              /* 0 not tried, 1 at 9 V, -1 not again until the cable is out */
++	if (on < 0) {
++		on = 0;
++		PE_parse_boot_argn("herochgafc", &on, sizeof(on));
++	}
++	if (on != 1) {
++		return false;
++	}
++	uint8_t s2;
++	if (!muic_read(MUIC_STATUS2, &s2)) {
++		return state == 1;
++	}
++	if (!(s2 & 0x40u)) {                    /* no VBUS */
++		if (state != 0) {
++			afc_off();
++			state = 0;
++		}
++		return false;
++	}
++	bool known = soc > -1000;
++	if (state == 1 && known && soc >= AFC_HOT_C) {
++		afc_off();
++		state = -1;
++		printf("HEROLTE AFC: SoC %d C, back to 5 V\n", soc);
++	} else if (state == 0 && known && soc < AFC_HOT_C && afc_plain_charger()) {
++		state = afc_request_9v() ? 1 : -1;
++	}
++	return state == 1;
++}
++
+ int herolte_chg_poll(bool *external, bool *charging, bool *full);
+ int
+ herolte_chg_poll(bool *external, bool *charging, bool *full)
+@@ -304,7 +491,14 @@
+ 		PE_parse_boot_argn("herochgma", &ilim_ma, sizeof(ilim_ma));
+ 		ilim_ma = ilim_ma > 2000 ? 2000 : ilim_ma;
+ 	}
+-	uint8_t want9 = (uint8_t)(ilim_ma / 33);
++	/* (0422) At 9 V the input limit is the adapter's 1.67 A; back on 5 V, herochgma's again. */
++	static bool was_9v;
++	bool at_9v = afc_poll(soc);
++	uint8_t want9 = (uint8_t)((at_9v ? AFC_ILIM_MA : ilim_ma) / 33);
++	if (was_9v && !at_9v && ilim_ma > 0 && (c9 & 0x7fu) > want9) {
++		(void)chg_write(CHG_CNFG_09, (uint8_t)((c9 & 0x80u) | want9));
++	}
++	was_9v = at_9v;
+ 	if (ilim_ma > 0 && ((d0 >> 5) & 3u) == 3u && cool && (c9 & 0x7fu) < want9 && (c6 & 0x0cu) == 0x0cu) {
+ 		uint8_t n9 = (uint8_t)((c9 & 0x80u) | want9);
+ 		if (chg_write(CHG_CNFG_09, n9) && chg_byte(CHG_CNFG_09, &c9)) {
