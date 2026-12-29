@@ -1,0 +1,96 @@
+herolte: notification LED as a charging light, boot-arg heroled=1, off by default. Untested.
+
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -482,6 +482,82 @@
+ 	return state == 1;
+ }
+ 
++/*
++ * (0423) The notification LED as a charging light: boot-arg heroled=1, off by default, never run on a phone.
++ * The MAX77854's top device (slave 0x66), registers as Samsung's drivers/leds/leds-max77854-rgb.c: LEDEN 0x30 (two bits
++ * an LED: 1 on, 2 blink), LED0..3BRT 0x31.. (white, red, green, blue), LEDRMP 0x36, LEDBLNK 0x38.
++ * Charging: heroledrgb=0xRRGGBB (default violet). Full: green. 15% or less, not charging: red, blinking.
++ */
++#define LED_ADDR                0x66u
++#define LED_CAP                 0x20u           /* of 0xff: dim on purpose */
++
++static bool
++led_write(uint8_t reg, uint8_t value)
++{
++	uint8_t b[2] = { reg, value };
++	lck_mtx_lock(&fg_bus_mtx);
++	fg_addr = LED_ADDR;
++	bool ok = fg_message(false, b, 2, true);
++	fg_addr = FG_ADDR;
++	lck_mtx_unlock(&fg_bus_mtx);
++	return ok;
++}
++
++static void
++led_show(uint32_t rgb, bool blink)
++{
++	uint8_t level[3] = {
++		(uint8_t)(((rgb >> 16) & 0xffu) * LED_CAP / 255u),
++		(uint8_t)(((rgb >> 8) & 0xffu) * (LED_CAP / 2u) / 255u),        /* green looks brighter */
++		(uint8_t)((rgb & 0xffu) * LED_CAP / 255u),
++	};
++	uint8_t enable = 0;
++	bool ok = led_write(0x36, 0x00) && led_write(0x38, 0x4a);       /* no ramp; 0.5 s on, 5 s off */
++	for (unsigned i = 0; ok && i < 3; i++) {
++		ok = led_write((uint8_t)(0x32 + i), level[i]);
++		if (level[i] != 0) {
++			enable |= (uint8_t)((blink ? 2u : 1u) << (2u * (i + 1u)));
++		}
++	}
++	if (!ok || !led_write(0x30, enable)) {
++		printf("HEROLTE LED: write failed\n");
++	}
++}
++
++static void
++led_poll(bool external, bool charging, bool full)
++{
++	static int on = -1;
++	static uint32_t color = 0x8000ffu;
++	static int64_t shown = -1;
++	if (on < 0) {
++		on = 0;
++		PE_parse_boot_argn("heroled", &on, sizeof(on));
++		PE_parse_boot_argn("heroledrgb", &color, sizeof(color));
++	}
++	if (on != 1) {
++		return;
++	}
++	uint32_t rgb = 0;
++	bool blink = false;
++	unsigned percent, mv, rem, cap;
++	int ma;
++	if (charging) {
++		rgb = color & 0xffffffu;
++	} else if (full) {
++		rgb = 0x00ff00u;
++	} else if (!external && herolte_fg_read(&percent, &mv, &ma, &rem, &cap) == 0 && percent <= 15u) {
++		rgb = 0xff0000u;
++		blink = true;
++	}
++	int64_t want = (int64_t)rgb | (blink ? (int64_t)1 << 32 : 0);
++	if (want != shown) {
++		shown = want;
++		led_show(rgb, blink);
++		printf("HEROLTE LED: %#08x%s\n", rgb, blink ? " blinking" : "");
++	}
++}
++
+ int herolte_chg_poll(bool *external, bool *charging, bool *full);
+ int
+ herolte_chg_poll(bool *external, bool *charging, bool *full)
+@@ -543,6 +619,7 @@
+ 	*external = ((d0 >> 5) & 3u) == 3u;
+ 	*charging = *external && dtls <= 3u;
+ 	*full = *external && dtls == 4u;
++	led_poll(*external, *charging, *full);
+ 	static unsigned logged;
+ 	static uint8_t last_d1 = 0xff, last_c0 = 0xff, last_d0 = 0xff;
+ 	if (logged++ % 10 == 0 || d1 != last_d1 || c0 != last_c0 || d0 != last_d0) {
