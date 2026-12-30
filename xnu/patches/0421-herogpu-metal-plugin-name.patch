@@ -1,0 +1,29 @@
+herolte: name the HeroMetal plug-in on IOAcceleratorES (herometal=1)
+
+Adapted from wardevsa/ios-a5xelte xnu patch 9198 (iOS 18), off by default.
+Not tested on a phone.
+
+--- a/iokit/Kernel/arm/HeroGPU.cpp
++++ b/iokit/Kernel/arm/HeroGPU.cpp
+@@ -329,8 +329,20 @@
+ 	if (accel) {
+ 		IOAcceleratorES *es = OSTypeAlloc(IOAcceleratorES);
+ 		if (es != NULL && es->init() && es->attach(this)) {
++			/*
++			 * (0421) Metal, after wardevsa/ios-a5xelte's 9198: Metal.framework reads these
++			 * off each IOAcceleratorES and loads /System/Library/Extensions/<name>.bundle
++			 * (gpu/metal, installed by hero-run), which gives a device only to processes
++			 * listed in the drop zone's metal.allow. Off unless herometal=1.
++			 */
++			int metal = 0;
++			PE_parse_boot_argn("herometal", &metal, sizeof(metal));
++			if (metal) {
++				es->setProperty("MetalPluginName", "HeroMetal");
++				es->setProperty("MetalPluginClassName", "HeroMetalDevice");
++			}
+ 			es->registerService();
+-			IOLog("HEROGPU: IOAcceleratorES registered\n");
++			IOLog("HEROGPU: IOAcceleratorES registered%s\n", metal ? ", Metal plug-in named" : "");
+ 		}
+ 		OSSafeReleaseNULL(es);
+ 	}

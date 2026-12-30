@@ -1,0 +1,77 @@
+herolte: a real power off and restart behind heropoweroff=1 (after wardevsa 9195). Untested.
+
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -3098,6 +3098,7 @@
+  * Boot-arg heropower=0: none of it. herotmu=0: the SoC's four TMUs are not read; by default they (BOOT DTB tmuctrl@1006x000, no clocks of their own)
+  * are read, nothing written, once a minute after the first two, for their calibration.
+  */
++static vm_offset_t hp_pmu;              /* (0425) mapped by the power thread: nothing is mapped at halt time */
+ volatile uint64_t herolte_screen_off_at;        /* mach time the display went off; 0 while it is on */
+ volatile int herolte_fg_temp_dc = -10000;       /* the battery, tenths of a degree; -10000 not read */
+ volatile int herolte_soc_top_c = -1000;        /* hero2lte: hottest TMU, C; -1000 not read (herolte_battery.c) */
+@@ -3154,6 +3155,7 @@
+ 		}
+ 	}
+ 	printf("HEROLTE POWER: Mongoose to %u MHz with the screen off or the SoC at %u C (back under %u C)\n", hp_boot_mhz(), hot, cool);
++	hp_pmu = ml_io_map(0x105c0000u, 0x4000);
+ 	/*
+ 	 * Note FE 0469: herogov=1, a load governor. The big cores stayed at herocpu_mhz (high voltage) the whole time the
+ 	 * screen was on (heat; 2600 vs 2288 MHz made no difference to the UI, boot 19). Every 200 ms the four Mongoose
+@@ -4279,6 +4281,41 @@
+ 	}
+ }
+ 
++/*
++ * (0425, wardevsa's 9195) A real power off and restart: boot-arg heropoweroff=1, off by default. Without it a shut
++ * down iOS leaves a core spinning with the screen dark until the battery is empty. Off is what Samsung's
++ * exynos-reboot.c does: PS_HOLD_CONTROL (PMU +0x330c) bit 8 low. With a cable in the PMIC keeps the rails, and the
++ * core then waits in WFI. Restart is the SWRESET herotwrp uses, without a reboot mode. Returns if not enabled.
++ */
++void herolte_power_down(int restart);
++
++void
++herolte_power_down(int restart)
++{
++	int on = 0;
++	vm_offset_t pmu = hp_pmu;
++
++	PE_parse_boot_argn("heropoweroff", &on, sizeof(on));
++	if (on != 1 || !pmu) {
++		return;
++	}
++	printf("HEROLTE POWER: %s\n", restart ? "restart (SWRESET)" : "power off (PS_HOLD low)");
++	delay(2000000);         /* for the log */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	if (restart) {
++		hg_wr(pmu, 0x80c, 0);                   /* INFORM3: no reboot mode, a normal boot */
++		__asm__ volatile ("dsb sy" ::: "memory");
++		hg_wr(pmu, 0x400, 1);                   /* SWRESET */
++	} else {
++		hg_wr(pmu, 0x330c, hg_rd(pmu, 0x330c) & ~(1u << 8));
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	delay(2000000);
++	for (;;) {
++		__builtin_arm_wfi();
++	}
++}
++
+ /*
+  * Boot-arg herotwrp=SECONDS: after that long the phone restarts into recovery by itself, as Samsung's sec_reboot does
+  * for "reboot recovery", so that a test runs with nobody at the buttons. The log has its last flush first.
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -753,6 +753,10 @@
+ 		printf("CPU halted\n");
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++	extern void herolte_power_down(int restart);    /* bsd/dev/herolte_gpu.c (0425) */
++	herolte_power_down(reboot);
++#endif
+ 	while (1) {
+ 		;
+ 	}

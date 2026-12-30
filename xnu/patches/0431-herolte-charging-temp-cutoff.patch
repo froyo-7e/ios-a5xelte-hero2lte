@@ -1,0 +1,152 @@
+herolte: battery temperature cutoff for wired and wireless charging (0431)
+
+Adds a battery temperature guard behind boot-arg herochgtemp=1 (off by
+default). Uses batt_adc_temp() from 0427 (exynos_adc.c v2,
+exynos8890-hero2lte_battery.dtsi, untested) and MAX77854 charger
+registers from Samsung's drivers/battery/max77854_charger.c:
+- CHG_DETAILS_00 (0xb3): CHGIN [6:5]==3 (wired), WCIN [4:3]==3 (wireless)
+- CHG_CNFG_00 (0xb7): clear bit 0 (MODE_CHGR) to stop charging while
+  keeping buck/system power on; restore saved value when cool
+- CHG_CNFG_02 (0xb9): cap fast-charge current [5:0] (50 mA/step) when
+  warm; restore saved value when cool
+- CHG_CNFG_09 (0xc0): cap wired CHGIN input limit [6:0] (~33 mA/step)
+  when warm; restore saved value when cool
+
+Thresholds: warm >= 39.0 C (cool < 37.0 C), cutoff >= 45.0 C (cool
+< 42.0 C). If the ADC cannot be read while herochgtemp=1, charging is
+paused as a fail-safe. Not tested on a phone.
+
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -725,6 +725,122 @@
+ 	}
+ }
+ 
++/*
++ * (0431) Battery temperature cutoff for ALL charging (wired and wireless).
++ * Off by default: requires boot-arg herochgtemp=1.
++ *
++ * Temperature source: batt_adc_temp() from 0427 (untested), reading SoC ADC
++ * channel 1 (drivers/iio/adc/exynos_adc.c v2, exynos8890-hero2lte_battery.dtsi).
++ * Charger registers from Samsung's drivers/battery/max77854_charger.c:
++ *   CHG_CNFG_00 (0xb7): bit 0 is MODE_CHGR (charging enable; clearing it keeps buck on)
++ *   CHG_CNFG_02 (0xb9): bits [5:0] are fast-charge CC current (50 mA/step)
++ *   CHG_CNFG_09 (0xc0): bits [6:0] are wired CHGIN input current limit (~33 mA/step)
++ */
++#define CHG_TEMP_WARM_DC        390             /* 39.0 C: reduce current */
++#define CHG_TEMP_COOL_DC        370             /* 37.0 C: restore current */
++#define CHG_TEMP_CUTOFF_DC      450             /* 45.0 C: stop charging */
++#define CHG_TEMP_RESUME_DC      420             /* 42.0 C: allow charging again */
++#define CHG_TEMP_WARM_CC_MA     500             /* 500 mA fast-charge cap when warm */
++#define CHG_TEMP_WARM_ILIM_MA   1000            /* 1000 mA wired input cap when warm */
++
++static bool
++chg_temp_enabled(void)
++{
++	static int on = -1;
++	if (on < 0) {
++		int v = 0;
++		PE_parse_boot_argn("herochgtemp", &v, sizeof(v));
++		on = v == 1;
++	}
++	return on == 1;
++}
++
++static void
++chg_temp_poll(bool wired, bool wireless, uint8_t c0, uint8_t c2, uint8_t c9)
++{
++	static bool is_warm, is_cutoff, saved_c0_ok, saved_c2_ok, saved_c9_ok, logged_unreadable;
++	static uint8_t saved_c0, saved_c2, saved_c9;
++	if (!chg_temp_enabled()) {
++		return;
++	}
++	if (!wired && !wireless) {
++		is_warm = is_cutoff = false;
++		saved_c0_ok = saved_c2_ok = saved_c9_ok = logged_unreadable = false;
++		return;
++	}
++	int dc = 0;
++	bool known = batt_adc_temp(&dc);
++	if (!known) {
++		if (!logged_unreadable) {
++			logged_unreadable = true;
++			printf("HEROLTE CHG TEMP: ADC unreadable, pausing charging\n");
++		}
++		if (c0 & 0x01u) {
++			if (!saved_c0_ok) {
++				saved_c0 = c0;
++				saved_c0_ok = true;
++			}
++			(void)chg_write(CHG_CNFG_00, (uint8_t)(c0 & ~0x01u));
++		}
++		return;
++	}
++	logged_unreadable = false;
++	if (dc >= CHG_TEMP_CUTOFF_DC && !is_cutoff) {
++		is_cutoff = true;
++		printf("HEROLTE CHG TEMP: %d.%d C, stopping charging (%s)\n", dc / 10, dc % 10,
++		    wired && wireless ? "wired+wireless" : wireless ? "wireless" : "wired");
++	} else if (dc < CHG_TEMP_RESUME_DC && is_cutoff) {
++		is_cutoff = false;
++		printf("HEROLTE CHG TEMP: %d.%d C, resuming charging\n", dc / 10, dc % 10);
++	}
++	if (dc >= CHG_TEMP_WARM_DC && !is_warm) {
++		is_warm = true;
++		printf("HEROLTE CHG TEMP: %d.%d C, reducing charge current\n", dc / 10, dc % 10);
++	} else if (dc < CHG_TEMP_COOL_DC && is_warm) {
++		is_warm = false;
++		printf("HEROLTE CHG TEMP: %d.%d C, restoring charge current\n", dc / 10, dc % 10);
++	}
++	if (is_cutoff) {
++		if (c0 & 0x01u) {
++			if (!saved_c0_ok) {
++				saved_c0 = c0;
++				saved_c0_ok = true;
++			}
++			(void)chg_write(CHG_CNFG_00, (uint8_t)(c0 & ~0x01u));
++		}
++	} else if (saved_c0_ok) {
++		(void)chg_write(CHG_CNFG_00, saved_c0);
++		saved_c0_ok = false;
++	}
++	if (is_warm) {
++		uint8_t want_cc = (uint8_t)(CHG_TEMP_WARM_CC_MA / 50);
++		if ((c2 & 0x3fu) > want_cc) {
++			if (!saved_c2_ok) {
++				saved_c2 = c2;
++				saved_c2_ok = true;
++			}
++			(void)chg_write(CHG_CNFG_02, (uint8_t)((c2 & ~0x3fu) | want_cc));
++		}
++		uint8_t want_ilim = (uint8_t)(CHG_TEMP_WARM_ILIM_MA / 33);
++		if (wired && (c9 & 0x7fu) > want_ilim) {
++			if (!saved_c9_ok) {
++				saved_c9 = c9;
++				saved_c9_ok = true;
++			}
++			(void)chg_write(CHG_CNFG_09, (uint8_t)((c9 & 0x80u) | want_ilim));
++		}
++	} else {
++		if (saved_c2_ok) {
++			(void)chg_write(CHG_CNFG_02, saved_c2);
++			saved_c2_ok = false;
++		}
++		if (saved_c9_ok) {
++			(void)chg_write(CHG_CNFG_09, saved_c9);
++			saved_c9_ok = false;
++		}
++	}
++}
++
+ int herolte_chg_poll(bool *external, bool *charging, bool *full);
+ int
+ herolte_chg_poll(bool *external, bool *charging, bool *full)
+@@ -767,6 +883,7 @@
+ 	*charging = *external && dtls <= 3u;
+ 	*full = *external && dtls == 4u;
+ 	led_poll(*external, *charging, *full);
++	chg_temp_poll(wired, wireless, c0, c2, c9);
+ 	static unsigned logged;
+ 	static uint8_t last_d1 = 0xff, last_c0 = 0xff, last_d0 = 0xff;
+ 	if (logged++ % 10 == 0 || d1 != last_d1 || c0 != last_d0) {

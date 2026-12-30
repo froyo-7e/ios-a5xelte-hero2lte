@@ -410,6 +410,23 @@ submit_now(uint64_t jc, uint64_t js)
 }
 
 /*
+ * What mali-metal asks beyond libdrm. wardevsa's herodrm batches submits and wires client memory through kernel
+ * calls 8 and 9; on this kernel those numbers are the fence calls, so: jobs go one at a time, and import is refused.
+ */
+EXPORT void herodrm_batch(int on);
+EXPORT void herodrm_batch(int on) { (void)on; }
+EXPORT void herodrm_flush(void);
+EXPORT void herodrm_flush(void) { }
+EXPORT int starbite_drm_import_host(int fd, void *address, uint64_t size, uint32_t *handle);
+EXPORT int
+starbite_drm_import_host(int fd, void *address, uint64_t size, uint32_t *handle)
+{
+   (void)fd; (void)address; (void)size; (void)handle;
+   errno = ENOTSUP;
+   return -1;
+}
+
+/*
  * HERO_ASYNC=1: a submit goes on a queue and returns; a thread of its own
  * makes the kernel's call, which lasts as long as the job. In order, so one
  * job's results are there for the next, as the kernel's synchronous submits

@@ -1,0 +1,221 @@
+herolte: port fail-safe watchdog from wardevsa/ios-a5xelte 0342 (0432)
+
+Ports Note FE 0437 from wardevsa/ios-a5xelte (branch herolte,
+xnu/patches/0342-notefe-merge.patch) into standalone bsd/dev/herolte_wdt.c.
+Off by default: enabled with boot-arg herowdt=1 (measure only) or
+herowdt=2 (armed, resets to recovery on hang/panic). Root can trigger a
+one-shot test with sysctl kern.herolte_wdt_stop=1. Not tested on a phone.
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,6 +110,7 @@
+ bsd/dev/herolte_touch.c			standard
+ bsd/dev/herolte_battery.c		standard
+ bsd/dev/herolte_gpu.c			standard
+ bsd/dev/herolte_bt_hci.c		standard
++bsd/dev/herolte_wdt.c			standard
+ bsd/dev/herolte_drop.c			standard
+ bsd/dev/herolte_wifi.c			standard
+ bsd/dev/sweet_sta.c			standard
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2205,4 +2205,11 @@
+ 	if (PE_parse_boot_argn("herotwrp", &twrp, sizeof(twrp)) && twrp > 0 &&
+ 	    kernel_thread_start(hg_twrp_thread, (void *)(uintptr_t)twrp, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++	{
++		int wdt_level = 0;
++		extern void hwdt_start(int level, uint32_t twrp_s);
++		if (PE_parse_boot_argn("herowdt", &wdt_level, sizeof(wdt_level)) && wdt_level > 0) {
++			hwdt_start(wdt_level, twrp);
++		}
++	}
+--- /dev/null
++++ b/bsd/dev/herolte_wdt.c
+@@ -0,0 +1,185 @@
++/*
++ * HEROLTE/HERO2LTE watchdog fail-safe, ported from wardevsa/ios-a5xelte
++ * (branch herolte, xnu/patches/0342-notefe-merge.patch, Note FE 0437).
++ *
++ * Off by default: runs only when boot-arg herowdt=1 (measure only) or
++ * herowdt=2 (armed, resets to recovery if the kernel hangs or panics).
++ * sysctl kern.herolte_wdt_stop=1 (root) stops the kicks for a one-shot test.
++ * Not tested on a phone.
++ */
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <sys/kauth.h>
++#include <sys/proc_internal.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++
++static uint32_t
++hwdt_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static void
++hwdt_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++
++/*
++ * Note FE (0437): the fail-safe. herotwrp's thread (herolte_gpu.c) gets the phone back to TWRP only while the kernel
++ * runs; a hang or a panic left it on a black screen for the buttons. Boot-arg herowdt=N starts this from the same
++ * place (right after herotwrp is read):
++ *   1  look and measure: PMU RST_STAT/disable/mask, INFORM2/3, PERIS's watchdog gates and the watchdog as found; the
++ *      counter run 1 s with the reset OFF to measure its real timeout; then stopped. Nothing else.
++ *   2  armed: INFORM2/3 = recovery from now on (as hg_twrp_thread and S7 0281's ha_guard write them), the PMU's watchdog
++ *      reset unmasked (0x408/0x40c bit 24, Samsung's drv_data_exynos8), the counter with RSTEN, kicked every quarter
++ *      timeout at priority 92 until herotwrp + 90 s (or 600 s without herotwrp). A hang or a halted panic stops the
++ *      kicks: the watchdog resets the phone, S-Boot reads INFORM3 and starts recovery (debug level LOW, 0x4f4c: no
++ *      upload mode). sysctl kern.herolte_wdt_stop=1 (root) stops the kicks on purpose: the one-shot test.
++ * Every boot with herowdt logs RST_STAT (bit 24: the last reset was this watchdog).
++ */
++extern kern_return_t kernel_thread_start_priority(thread_continue_t, void *, integer_t, thread_t *);
++void hwdt_start(int level, uint32_t twrp_s);
++static vm_offset_t ns_pmu, ns_wdt;
++static volatile int ns_stop;
++static int ns_level;
++static uint32_t ns_twrp, ns_timeout_ms;
++
++#define NS_WTCON_RUN    ((0xffu << 8) | (3u << 3) | (1u << 5))      /* prescale /256, /128, enabled */
++
++static void
++ns_sleep_ms(uint32_t ms)
++{
++	assert_wait_timeout((event_t)&ns_stop, THREAD_UNINT, ms, NSEC_PER_MSEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++hwdt_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	hwdt_wr(ns_wdt, 0, 0);
++	hwdt_wr(ns_wdt, 4, 0xffff);
++	hwdt_wr(ns_wdt, 8, 0xffff);
++	hwdt_wr(ns_wdt, 0, NS_WTCON_RUN);                     /* counting, no reset yet */
++	uint32_t c0 = hwdt_rd(ns_wdt, 8);
++	ns_sleep_ms(1000);
++	uint32_t c1 = hwdt_rd(ns_wdt, 8);
++	uint32_t per_s = c0 > c1 ? c0 - c1 : 0;
++	ns_timeout_ms = per_s ? (uint32_t)(65535ull * 1000 / per_s) : 0;
++	printf("HEROLTE WDT: watchdog counted %u -> %u in 1 s: %u a second, timeout %u ms\n", c0, c1, per_s, ns_timeout_ms);
++	if (ns_level < 2 || ns_timeout_ms < 8000) {
++		hwdt_wr(ns_wdt, 0, 0);
++		printf("HEROLTE WDT: level %d: watchdog stopped again (%s)\n", ns_level,
++		    ns_level < 2 ? "measure only" : "timeout too short to arm");
++		return;
++	}
++	hwdt_wr(ns_pmu, 0x808, 0x12345678);                   /* INFORM2 */
++	hwdt_wr(ns_pmu, 0x80c, 0x12345674);                   /* INFORM3: recovery */
++	hwdt_wr(ns_pmu, 0x408, hwdt_rd(ns_pmu, 0x408) & ~(1u << 24));
++	hwdt_wr(ns_pmu, 0x40c, hwdt_rd(ns_pmu, 0x40c) & ~(1u << 24));
++	hwdt_wr(ns_wdt, 8, 0xffff);
++	hwdt_wr(ns_wdt, 0, NS_WTCON_RUN | 1u);                /* + RSTEN */
++	uint32_t until_s = ns_twrp ? ns_twrp + 90 : 600;
++	uint64_t now, end;
++	clock_interval_to_deadline(until_s, NSEC_PER_SEC, &end);
++	printf("HEROLTE WDT: ARMED: INFORM3 %#x, PMU disable %#x mask %#x, WTCON %#x; kicked every %u ms for %u s\n",
++	    hwdt_rd(ns_pmu, 0x80c), hwdt_rd(ns_pmu, 0x408), hwdt_rd(ns_pmu, 0x40c), hwdt_rd(ns_wdt, 0),
++	    ns_timeout_ms / 4, until_s);
++	for (;;) {
++		now = mach_absolute_time();
++		if (ns_stop) {
++			printf("HEROLTE WDT: kicks stopped on request (test): reset in about %u ms\n", ns_timeout_ms);
++			return;
++		}
++		if (now > end) {
++			printf("HEROLTE WDT: %u s passed: kicks stopped, the watchdog resets in about %u ms\n", until_s, ns_timeout_ms);
++			return;
++		}
++		hwdt_wr(ns_wdt, 8, 0xffff);
++		ns_sleep_ms(ns_timeout_ms / 4);
++	}
++}
++
++static void
++hwdt_to_twrp(__unused void *arg, __unused wait_result_t wr)
++{
++	printf("HEROLTE WDT: the last reset was the watchdog: to recovery in 12 s\n");
++	ns_sleep_ms(12000);
++	hwdt_wr(ns_pmu, 0x808, 0x12345678);
++	hwdt_wr(ns_pmu, 0x80c, 0x12345674);
++	__asm__ volatile ("dsb sy" ::: "memory");
++	hwdt_wr(ns_pmu, 0x400, 1);                            /* SWRESET */
++}
++
++void
++hwdt_start(int level, uint32_t twrp_s)
++{
++	vm_offset_t peris = ml_io_map(0x10040000u, 0x3000);
++	ns_pmu = ml_io_map(0x105c0000u, 0x1000);
++	ns_wdt = ml_io_map(0x10020000u, 0x1000);
++	ns_level = level;
++	ns_twrp = twrp_s;
++	if (!peris || !ns_pmu || !ns_wdt) {
++		printf("HEROLTE WDT: map failed\n");
++		return;
++	}
++	uint32_t gate = hwdt_rd(peris, 0x800);
++	printf("HEROLTE WDT: level %d; PMU RST_STAT %#x (watchdog reset %u) disable %#x mask %#x INFORM2 %#x INFORM3 %#x; "
++	    "PERIS gates %#x (wdt bits 8-9: %u%u) man %#x qstate %#x %#x\n", level, hwdt_rd(ns_pmu, 0x404),
++	    (hwdt_rd(ns_pmu, 0x404) >> 24) & 1, hwdt_rd(ns_pmu, 0x408), hwdt_rd(ns_pmu, 0x40c), hwdt_rd(ns_pmu, 0x808),
++	    hwdt_rd(ns_pmu, 0x80c), gate, (gate >> 9) & 1, (gate >> 8) & 1, hwdt_rd(peris, 0x1800),
++	    hwdt_rd(peris, 0x2410), hwdt_rd(peris, 0x2414));
++	if ((hwdt_rd(ns_pmu, 0x404) >> 24) & 1) {
++		/* wdt-1: after the watchdog's reset S-Boot boots iOS again (INFORM2/3 read 0 here): SWRESET with INFORM3 set
++		 * (hg_twrp_thread's proven exit) turns it into recovery. */
++		thread_t th;
++		if (kernel_thread_start(hwdt_to_twrp, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++			return;
++		}
++	}
++	if (!((gate >> 8) & 3)) {
++		printf("HEROLTE WDT: watchdog clocks read as gated: not touched\n");
++		return;
++	}
++	printf("HEROLTE WDT: watchdog as found: WTCON %#x WTDAT %#x WTCNT %#x\n", hwdt_rd(ns_wdt, 0), hwdt_rd(ns_wdt, 4),
++	    hwdt_rd(ns_wdt, 8));
++	thread_t th;
++	if (kernel_thread_start_priority(hwdt_thread, NULL, 92, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
++static int
++herolte_wdt_stop_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int value = ns_stop;
++	int error = sysctl_handle_int(oidp, &value, 0, req);
++	if (error || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	if (value == 1 && ns_level >= 2 && ns_timeout_ms) {
++		printf("HEROLTE WDT: stop requested by pid %d\n", proc_selfpid());
++		ns_stop = 1;
++		thread_wakeup((event_t)&ns_stop);
++	}
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, herolte_wdt_stop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, herolte_wdt_stop_sysctl, "I", "HEROLTE: 1 stops the fail-safe watchdog's kicks (test; herowdt=2)");
++
++#endif /* ARM64_BOARD_CONFIG_HEROLTE */

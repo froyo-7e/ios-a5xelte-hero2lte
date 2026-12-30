@@ -1,0 +1,38 @@
+diff --git a/bsd/dev/herolte_wifi.c b/bsd/dev/herolte_wifi.c
+--- a/bsd/dev/herolte_wifi.c
++++ b/bsd/dev/herolte_wifi.c
+@@ -1702,6 +1702,9 @@
+ {
+ 	uint64_t down_since = 0;
+ 	unsigned quiet = 0;
++	uint64_t rssi_at = 0;
++	int said_rssi = 0;
++	unsigned rssi_said = 0;
+ 	for (;;) {
+ 		bool lost = false;
+ 		lck_mtx_lock(&hw_lock);
+@@ -1742,6 +1745,24 @@
+ 				}
+ 			}
+ 		}
++		/* The strength was only read at the join, so iOS's bars never moved: read it again every 3 s */
++		if (hw_phase == HAKIOS_STA_JOINED && down_since == 0) {
++			uint64_t now = mach_absolute_time(), ns = 0;
++			absolutetime_to_nanoseconds(now - rssi_at, &ns);
++			if (ns >= 3000000000ull) {
++				uint8_t rssi[12] = { 0 };
++				rssi_at = now;
++				if (hw_ioctl(WLC_GET_RSSI, NULL, NULL, 0, rssi, sizeof(rssi)) == 0 && (int32_t)hw_get32(rssi) < 0) {
++					hw_target.rssi = (int16_t)(int32_t)hw_get32(rssi);
++					int moved = hw_target.rssi - said_rssi;
++					if ((moved >= 8 || moved <= -8) && rssi_said < 100) {
++						rssi_said++;
++						said_rssi = hw_target.rssi;
++						printf("HEROLTE WIFI: signal %d dBm\n", said_rssi);
++					}
++				}
++			}
++		}
+ 		bool moving = hw_rx_frames + hw_tx_next != before || hw_txq_out != hw_txq_in;
+ 		bool settled = hw_phase == HAKIOS_STA_JOINED || hw_phase == HAKIOS_STA_IDLE || hw_phase == HAKIOS_STA_OFF;
+ 		quiet = moving ? 0 : quiet + 1;

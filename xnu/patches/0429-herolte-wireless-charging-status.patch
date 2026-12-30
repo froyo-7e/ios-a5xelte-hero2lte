@@ -1,0 +1,19 @@
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -757,7 +757,14 @@
+ 		}
+ 	}
+ 	unsigned dtls = d1 & 0x0fu;
+-	*external = ((d0 >> 5) & 3u) == 3u;
++	/* (0429) A Qi pad comes in on WCIN (DETAILS_00 bits 4:3, 3 = valid, as Samsung's max77854_charger.c): read only */
++	bool wired = ((d0 >> 5) & 3u) == 3u, wireless = ((d0 >> 3) & 3u) == 3u;
++	static bool was_wireless;
++	if (wireless != was_wireless) {
++		was_wireless = wireless;
++		printf("HEROLTE CHG: wireless power %s\n", wireless ? "in" : "gone");
++	}
++	*external = wired || wireless;
+ 	*charging = *external && dtls <= 3u;
+ 	*full = *external && dtls == 4u;
+ 	led_poll(*external, *charging, *full);

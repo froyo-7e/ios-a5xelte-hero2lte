@@ -15,6 +15,7 @@
 #include <sys/sysctl.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <objc/message.h>
 extern void *objc_autoreleasePoolPush(void);
 extern void objc_autoreleasePoolPop(void *pool);
@@ -681,6 +682,49 @@ install_audio_plugin(void)
    copy_audio_file(DROP_DIR "audio/Info.plist", "/System/Library/Audio/Plug-Ins/HAL/HakiosAudio.driver/Info.plist", 0644);
 }
 
+/* copy_audio_file for any plug-in (from wardevsa). */
+static void
+copy_plugin_file(const char *what, const char *from, const char *to, mode_t mode)
+{
+   char buffer[65536];
+   ssize_t n;
+   int in = open(from, O_RDONLY), out = in >= 0 ? open(to, O_WRONLY | O_CREAT | O_TRUNC, mode) : -1;
+   while (out >= 0 && (n = read(in, buffer, sizeof(buffer))) > 0) {
+      if (write(out, buffer, (size_t)n) != n)
+         break;
+   }
+   if (out >= 0) {
+      fchmod(out, mode);
+      close(out);
+   }
+   if (in >= 0)
+      close(in);
+   herodrm_log("hero-run: %s plug-in: %s: %s", what, to, out >= 0 ? "put" : "not put");
+}
+
+/*
+ * The Metal plug-in (gpu/metal, docs/herolte-metal.md M3) where Metal.framework looks for the kernel's IOAcceleratorES
+ * (MetalPluginName HeroMetal): /System/Library/Extensions/HeroMetal.bundle. It gives a device only to the processes named
+ * in DROP_DIR metal.allow, and loads the driver (DROP_DIR lib/libhakiosmetal.dylib) only for them. Installed when the
+ * drop zone's executable differs from the one there; Metal reads the bundle in each process that asks, so the next
+ * process to ask sees it.
+ */
+static void
+install_metal_plugin(void)
+{
+   struct stat from, to;
+   const char *bundle = "/System/Library/Extensions/HeroMetal.bundle";
+   const char *exe = "/System/Library/Extensions/HeroMetal.bundle/HeroMetal";
+   int have = stat(DROP_DIR "metal/HeroMetal", &from) == 0, there = stat(exe, &to) == 0;
+   herodrm_log("hero-run: Metal plug-in: drop zone %lld bytes, Extensions %lld bytes", have ? (long long)from.st_size : -1,
+               there ? (long long)to.st_size : -1);
+   if (!have || (there && to.st_size == from.st_size && to.st_mtime >= from.st_mtime))
+      return;
+   mkdir(bundle, 0755);
+   copy_plugin_file("Metal", DROP_DIR "metal/HeroMetal", exe, 0755);
+   copy_plugin_file("Metal", DROP_DIR "metal/Info.plist", "/System/Library/Extensions/HeroMetal.bundle/Info.plist", 0644);
+}
+
 /*
  * Widgets in the background (boot-0319): CalendarWidgetExtension takes two cores for the whole session, GeneralMapsWidget
  * and symptomsd one or two each, and with everything at 1000-1400% of 800% backboardd and SpringBoard miss frames
@@ -999,6 +1043,43 @@ haptics_engine_probe(void)
    ((void (*)(id, SEL, id))objc_msgSend)(engine, sel_registerName("stopWithCompletionHandler:"), NULL);
 }
 
+/* Half a second of square wave straight to the kernel's motor node, past iOS: felt = the node and the motor work. */
+static void
+haptics_direct_probe(void)
+{
+   int fd = open("/dev/hakios-haptic", O_WRONLY | O_NONBLOCK);
+   if (fd < 0) {
+      herodrm_log("hero-run: haptics: direct: no /dev/hakios-haptic (%s)", strerror(errno));
+      return;
+   }
+   int16_t samples[480];
+   for (unsigned i = 0; i < 480; i++)
+      samples[i] = (i / 40) & 1 ? 20000 : -20000;
+   herodrm_log("hero-run: haptics: direct: half a second to the motor node now");
+   int failed = 0;
+   for (int i = 0; i < 50; i++) {
+      if (write(fd, samples, sizeof(samples)) < 0)
+         failed++;
+      usleep(10000);
+   }
+   close(fd);
+   herodrm_log("hero-run: haptics: direct: done, %d of 50 writes failed", failed);
+}
+
+/* SpringBoard's ringer switch (1 ring, 0 silent): until it says 1, system sounds may be played in silence. */
+static void
+haptics_ringer_log(void)
+{
+   uint64_t state = 0;
+   int token;
+   if (notify_register_check("com.apple.springboard.ringerstate", &token) != NOTIFY_STATUS_OK)
+      return;
+   for (int i = 0; i < 60 && (notify_get_state(token, &state) != NOTIFY_STATUS_OK || !state); i++)
+      sleep(1);
+   herodrm_log("hero-run: haptics: the ringer is %s", state ? "on" : "off (or SpringBoard never said)");
+   notify_cancel(token);
+}
+
 static void *
 haptics_probe(__unused void *unused)
 {
@@ -1024,12 +1105,17 @@ haptics_probe(__unused void *unused)
       CFRelease(key);
       herodrm_log("hero-run: haptics: MobileGestalt %s = %s", keys[i], text);
    }
+   haptics_direct_probe();
+   sleep(3);
+   haptics_ringer_log();
    haptics_engine_probe();
    void *at = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
    void (*play)(uint32_t) = at ? (void (*)(uint32_t))dlsym(at, "AudioServicesPlaySystemSound") : NULL;
-   for (int i = 0; play && i < 3; i++) {
-      herodrm_log("hero-run: haptics: the system's vibration (4095), %d of 3", i + 1);
-      play(4095);
+   /* peek, pop, "nope" (the system's haptic feedbacks), then the ringer's vibration */
+   static const uint32_t sounds[] = { 1519, 1520, 1521, 4095, 4095 };
+   for (unsigned i = 0; play && i < sizeof(sounds) / sizeof(sounds[0]); i++) {
+      herodrm_log("hero-run: haptics: system sound %u", sounds[i]);
+      play(sounds[i]);
       sleep(3);
    }
    if (!play)
@@ -1044,6 +1130,7 @@ main(int main_argc, char **main_argv)
       return register_apps(main_argc, main_argv);
    disable_bluetooth_audio();
    install_audio_plugin();
+   install_metal_plugin();
    reduce_transparency();
    remove_listed_apps();
    remove_ls_db_once();
