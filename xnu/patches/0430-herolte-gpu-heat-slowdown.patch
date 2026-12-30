@@ -1,0 +1,66 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -2665,6 +2665,39 @@
+ }
+ 
+ /*
++ * (0430) Graphics slowdown when hot: with the hottest TMU at herogpuhot C (80; 0 turns this off) or above, each job from
++ * userland is followed by a pause as long as the job took (at most 30 ms), about half the GPU's duty, until 5 C cooler.
++ * No clock or voltage is touched. The pause is outside hg_mtx. No TMU reading (herotmu=0, heropower=0): no slowdown.
++ */
++static void
++hg_heat_pause(uint64_t job_us)
++{
++	extern volatile int herolte_soc_top_c;
++	static int limit = -1;
++	static bool slow;
++	if (limit < 0) {
++		int v = 80;
++		PE_parse_boot_argn("herogpuhot", &v, sizeof(v));
++		limit = v > 0 ? v : 0;
++	}
++	int t = herolte_soc_top_c;
++	if (limit == 0 || t <= -1000) {
++		return;
++	}
++	if (!slow && t >= limit) {
++		slow = true;
++		printf("HEROLTE GPU: hot (%d C), slowing down\n", t);
++	} else if (slow && t < limit - 5) {
++		slow = false;
++		printf("HEROLTE GPU: cooled (%d C), full speed\n", t);
++	}
++	if (slow) {
++		uint64_t ms = (job_us + 999) / 1000;
++		hg_msleep(ms > 30 ? 30u : (unsigned)ms);
++	}
++}
++
++/*
+  * Run the job chain at GPU VA jc on slot js (0: fragment, 1: vertex,
+  * tiler, compute) on all shader cores and wait (bounded). Returns 0 when
+  * it finished cleanly, else JS_STATUS (or ~0 if it never ran); *us = time.
+@@ -2677,6 +2710,7 @@
+ 	}
+ 	lck_mtx_lock(hg_mtx);
+ 	uint32_t status = ~0u;
++	uint64_t ran_us = 0;
+ 	if (hg_up_state == 1) {
+ 		uint64_t start = mach_absolute_time();
+ 		hg_affinity = hg_rd(hg_gpu, SHADER_PRESENT_LO);
+@@ -2693,11 +2727,13 @@
+ 		if (ok) {
+ 			hg_seq++;
+ 		}
++		ran_us = hg_us_since(start);
+ 		if (us) {
+-			*us = hg_us_since(start);
++			*us = ran_us;
+ 		}
+ 	}
+ 	lck_mtx_unlock(hg_mtx);
++	hg_heat_pause(ran_us);
+ 	return status;
+ }
+ 
