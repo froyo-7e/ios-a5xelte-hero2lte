@@ -13,3 +13,6 @@ table, watched, warm to the touch = unplug. Log lines: `HEROLTE AFC:`.
 On the lock screen, with `herosb=1` and this build's `libherosb.dylib`, `NN% Charged` reads `Fast Charge: NN%` while at
 9 V (English only; `fastcharge.off` in the drop turns it off). The 9 V request happens at the next 30 s charger check,
 so the text right at plug-in may still say `Charged`.
+
+**Warning:** the 39 C battery protection above does not work: the gauge temperature stays at 28.0 C under iOS
+(HEROLTE_PROGRESS.md, boots 0330-0331). Only the SoC 50 C limit is real. Watch the phone while it fast charges.
