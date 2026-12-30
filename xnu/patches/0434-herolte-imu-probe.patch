@@ -1,0 +1,24 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -3898,2 +3898,19 @@
+ 		}
++		uint32_t imu_on = 0;   /* (0434) off by default until hero2lte IMU bus/ID is verified */
++		PE_parse_boot_argn("herolte_imu", &imu_on, sizeof(imu_on));
++		if (imu_on) {
++			extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++			uint32_t imu_bus_pa = 0;
++			PE_parse_boot_argn("herolte_imu_bus", &imu_bus_pa, sizeof(imu_bus_pa));
++			printf("HEROLTE IMU: probe requested (bus=%#x, read-only)\n", imu_bus_pa);
++			if (imu_bus_pa != 0) {
++				vm_offset_t map = ml_io_map(imu_bus_pa, 0x1000);
++				if (map) {
++					volatile uint32_t *reg = (volatile uint32_t *)map;
++					printf("HEROLTE IMU: map=%#llx ctl=%#x int=%#x fifo=%#x\n",
++					    (unsigned long long)map, reg[0], reg[0x24 / 4], reg[0x30 / 4]);
++				} else {
++					printf("HEROLTE IMU: ml_io_map failed for %#x\n", imu_bus_pa);
++				}
++			}
++		}
+ 		return 0;
