@@ -69,7 +69,7 @@ The boot arguments in daily use (they must stay under 608 characters):
 CMDLINE="heroaudio=3 heroquantum=500 debug=0xc keepsyms=1 -noprogress rd=ufsroot0 \
 ufsroot=USERDATA ufsrw=1 rootrw=1 cs_enforcement_disable=1 unentitled_ios_sim_launch=1 \
 ignition_level=1 launchd_unsecure_cache=1 wdt=-1 -wdt_no_pmu wdt_test=no_user_checkin \
-a5fb_keep_on=1 a5fb_noconsole=1 a5fb_perf=1 a5fb_hz=60 sweetfb_native=1 sweetfb_scale=1 \
+a5fb_keep_on=1 a5fb_noconsole=1 a5fb_hz=60 sweetfb_native=1 sweetfb_scale=1 \
 sweetfb_lw=640 sweetfb_lh=1136 sweetfb_gpu=1 cpus=8 herogl=1 sweettop=1 \
 vm_compression_limit=98304 vm_compressor=2 \
 heronoexec=vmd,bluetoothd,searchd,ReportCrash,aggregated,analyticsd,cloudd,homed,driverkitd \
@@ -79,6 +79,13 @@ python3 tools/mkpayload.py kernel.development.herolte herolte.adt payload.bin --
 ```
 
 Keep `-noprogress`: a boot line without it panicked early (not yet understood).
+
+**S7 edge (hero2lte): add `herotouch=3`.** The default touch mode goes through the
+APM, which never answers on this phone. Mode 3 uses the supplies S-Boot leaves on.
+The line above has room for it (`a5fb_perf=1` was left out: it is the default).
+Not tested with a normal power-on. If the display misbehaves, try `herotouch=6`.
+If touch is dead, start iOS from TWRP and keep the log: `no ACK at 0x48` means the
+touch chip's supply or its I2C clock was off.
 
 With patch 0330 the Mongoose cores go back to the bootloader's 728 MHz while
 the screen is off (Power) and while the battery is at 42 C or more
