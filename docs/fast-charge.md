@@ -14,5 +14,8 @@ On the lock screen, with `herosb=1` and this build's `libherosb.dylib`, `NN% Cha
 9 V (English only; `fastcharge.off` in the drop turns it off). The 9 V request happens at the next 30 s charger check,
 so the text right at plug-in may still say `Charged`.
 
-**Warning:** the 39 C battery protection above does not work: the gauge temperature stays at 28.0 C under iOS
-(HEROLTE_PROGRESS.md, boots 0330-0331). Only the SoC 50 C limit is real. Watch the phone while it fast charges.
+**Battery temperature (patch 0427, never run on a phone).** The gauge value above stays at 28.0 C under iOS, so 0427 reads
+the battery's thermistor on the SoC's ADC (Samsung's channel 1 and conversion table) instead. It is on with `herochgafc=1`;
+if the ADC gives no reading, there is no 9 V. `herobattadc=0` goes back to the gauge (then only the SoC 50 C limit is
+real). `herobattadc=1` without fast charge only logs the reading: `HEROLTE BATT ADC:`. Do that first, and check that the
+number is near room temperature when cold and rises when the phone is warm. The boot line must stay under 608 characters.

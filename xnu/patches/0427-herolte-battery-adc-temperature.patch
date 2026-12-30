@@ -1,0 +1,134 @@
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -453,10 +453,114 @@
+ 
+ static bool afc_batt_hot;
+ 
++/*
++ * (0427) The battery's own thermistor, never run on a phone. The gauge's TEMP is what Android last wrote into it; Samsung
++ * reads the thermistor on the SoC's ADC (exynos8890-hero2lte_battery.dtsi: temp_adc_type AP, "adc-temp" is channel 1).
++ * The ADC (0x13620000) is driven as drivers/iio/adc/exynos_adc.c's v2; its clock gate (CMU_PERIC0 0x800 bit 7) is only
++ * read, and the ADC is not touched while it is off. On with herochgafc=1 unless herobattadc=0; herobattadc=1 alone logs it.
++ */
++extern void IODelay(unsigned microseconds);
++
++#define ADC_PA                  0x13620000u
++#define ADC_CMU_PA              0x13610000u
++#define ADC_CMU_GATE            0x0800
++#define ADC_CMU_GATE_ADCIF      (1u << 7)
++#define ADC_CON1                0x00
++#define ADC_CON2                0x04
++#define ADC_DATA                0x0c
++#define ADC_INT_EN              0x10
++#define ADC_INT_ST              0x14
++#define ADC_BATT_CHANNEL        1u
++
++static LCK_GRP_DECLARE(batt_adc_grp, "herolte-batt-adc");
++static LCK_MTX_DECLARE(batt_adc_mtx, &batt_adc_grp);
++static vm_offset_t batt_adc, batt_adc_cmu;
++
++static bool
++batt_adc_enabled(void)
++{
++	static int on = -1;
++	if (on < 0) {
++		int v = 0;
++		PE_parse_boot_argn("herochgafc", &v, sizeof(v));
++		v = v == 1;
++		PE_parse_boot_argn("herobattadc", &v, sizeof(v));
++		on = v == 1;
++	}
++	return on == 1;
++}
++
++static bool
++batt_adc_sample(unsigned *raw)
++{
++	fg_wr(batt_adc, ADC_INT_ST, 1);
++	fg_wr(batt_adc, ADC_CON2, (fg_rd(batt_adc, ADC_CON2) & ~0xfu) | ADC_BATT_CHANNEL);
++	fg_wr(batt_adc, ADC_CON1, fg_rd(batt_adc, ADC_CON1) | 1u);
++	for (unsigned t = 0; t < 200; t++) {
++		if (fg_rd(batt_adc, ADC_INT_ST) & 1u) {
++			*raw = fg_rd(batt_adc, ADC_DATA) & 0xfffu;
++			fg_wr(batt_adc, ADC_INT_ST, 1);
++			return true;
++		}
++		IODelay(10);
++	}
++	return false;
++}
++
++/* Samsung's temp_table_adc and temp_table_data: the reading rises as the battery cools. False: no usable reading. */
++static bool
++batt_adc_temp(int *tenths)
++{
++	static const uint16_t adc[] = { 297, 347, 406, 476, 564, 642, 754, 828, 879, 934, 1030, 1127, 1194, 1265, 1370, 1484,
++		                        1573, 1657, 1787, 1922, 2016, 2253, 2482, 2706, 2927, 3007, 3123, 3228, 3297, 3361,
++		                        3445, 3585, 3710 };
++	static const int16_t deg[] = { 900, 850, 800, 750, 700, 650, 600, 570, 550, 530, 500, 470, 450, 430, 400, 370, 350,
++		                       330, 300, 270, 250, 200, 150, 100, 50, 30, 0, -30, -50, -70, -100, -150, -200 };
++	const unsigned n = sizeof(adc) / sizeof(adc[0]);
++	static unsigned said;
++	unsigned v[3] = { 0 };
++	bool ok = false;
++
++	lck_mtx_lock(&batt_adc_mtx);
++	if (!batt_adc_cmu) {
++		batt_adc_cmu = ml_io_map(ADC_CMU_PA, 0x1000);
++	}
++	if (!batt_adc) {
++		batt_adc = ml_io_map(ADC_PA, 0x1000);
++	}
++	if (batt_adc && batt_adc_cmu && (fg_rd(batt_adc_cmu, ADC_CMU_GATE) & ADC_CMU_GATE_ADCIF)) {
++		fg_wr(batt_adc, ADC_CON1, 1u << 2);                             /* soft reset */
++		fg_wr(batt_adc, ADC_CON2, (1u << 10) | (1u << 9) | (1u << 8) | (6u << 4));
++		fg_wr(batt_adc, ADC_INT_EN, 1);                                 /* polled: no handler, the line stays masked */
++		ok = batt_adc_sample(&v[0]) && batt_adc_sample(&v[1]) && batt_adc_sample(&v[2]);
++		fg_wr(batt_adc, ADC_INT_EN, 0);
++	} else if (said == 0) {
++		said = 1;
++		printf("HEROLTE BATT ADC: not mapped, or its clock is off\n");
++	}
++	lck_mtx_unlock(&batt_adc_mtx);
++	if (!ok) {
++		return false;
++	}
++	unsigned raw = v[0] > v[1] ? (v[1] > v[2] ? v[1] : v[0] > v[2] ? v[2] : v[0]) : (v[0] > v[2] ? v[0] : v[1] > v[2] ? v[2] : v[1]);
++	if (raw < adc[0] || raw > adc[n - 1]) {                                 /* open, shorted or not this sensor */
++		return false;
++	}
++	unsigned i = 1;
++	while (i < n - 1 && raw > adc[i]) {
++		i++;
++	}
++	*tenths = deg[i - 1] + (deg[i] - deg[i - 1]) * (int)(raw - adc[i - 1]) / (int)(adc[i] - adc[i - 1]);
++	return true;
++}
++
+ /* The gauge's TEMP 0x08 (0330): signed, 1/256 degree. False: no usable reading. */
+ static bool
+ afc_batt_temp(int *tenths)
+ {
++	if (batt_adc_enabled()) {
++		return batt_adc_temp(tenths);           /* no reading: no 9 V */
++	}
+ 	uint16_t raw;
+ 	if (!fg_word(0x08, &raw) || raw == 0xffffu || raw == 0) {
+ 		return false;
+@@ -706,6 +810,15 @@
+ 	if (fg_word(0x08, &temp)) {
+ 		herolte_fg_temp_dc = (int)(int16_t)temp * 10 / 256;
+ 	}
++	int real = 0;
++	if (batt_adc_enabled() && batt_adc_temp(&real)) {
++		static int said_dc = -1000;
++		if (real - said_dc >= 10 || said_dc - real >= 10) {
++			said_dc = real;
++			printf("HEROLTE BATT ADC: %d tenths of a degree (gauge says %d)\n", real, herolte_fg_temp_dc);
++		}
++		herolte_fg_temp_dc = real;
++	}
+ 	unsigned permille = ((unsigned)soc * 10u) >> 8;
+ 	unsigned p = (permille * 1000u / FG_CAPACITY_MAX + 5u) / 10u;
+ 	*percent = p > 100 ? 100 : p;
