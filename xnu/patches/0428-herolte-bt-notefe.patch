@@ -1,0 +1,1157 @@
+herolte: port BCM4359 Bluetooth over UART1 from wardevsa/ios-a5xelte 0342
+
+Ports Note FE 0432-0435 from wardevsa/ios-a5xelte (branch herolte,
+xnu/patches/0342-notefe-merge.patch) into standalone bsd/dev/herolte_bt.c:
+read-only clock/pin probe, UART1 loopback, BCM4359 power sequencing,
+HCI H4 Reset/Version/Name, .hcd patchram upload (kern.herolte_bt_fw),
+and com.apple.uart(.sk).bluetooth + Skywalk kernel-pipe bridge.
+
+Off by default: nothing runs at boot. Root triggers steps 1-8 via
+sysctl kern.herolte_bt. Not tested on a phone.
+
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -110,6 +110,7 @@
+ bsd/dev/herolte_touch.c			standard
+ bsd/dev/herolte_battery.c		standard
+ bsd/dev/herolte_gpu.c			standard
+ bsd/dev/herolte_bt_hci.c		standard
++bsd/dev/herolte_bt.c			standard
+ bsd/dev/herolte_drop.c			standard
+ bsd/dev/herolte_wifi.c			standard
+ bsd/dev/sweet_sta.c			standard
+--- /dev/null
++++ b/bsd/dev/herolte_bt.c
+@@ -0,0 +1,1132 @@
++/*
++ * HEROLTE/HERO2LTE Bluetooth (BCM4359 over UART1), ported from
++ * wardevsa/ios-a5xelte branch herolte xnu/patches/0342-notefe-merge.patch
++ * (Note FE 0432-0435).
++ *
++ * Off by default: nothing runs at boot and no hardware register is touched
++ * until root writes to sysctl kern.herolte_bt:
++ *   1  read-only clocks (CMU_TOP/CMU_PERIC1) and GPIO pins
++ *   2  same + UART1 registers (only when both clocks read as on)
++ *   3  UART1 up (115200 8N1 polling) + internal loopback
++ *   4  + power BCM4359 (BT_WAKE high, BT_REG_ON pulse, auto RTS/CTS)
++ *   5  + HCI Reset, Read Local Version, Read Local Name
++ *   6  power chip off (BT_REG_ON low)
++ *   7  steps 3-5 + .hcd patchram uploaded via sysctl kern.herolte_bt_fw
++ *   8  steps 3-5 + patch + com.apple.uart(.sk).bluetooth + Skywalk kpipe
++ *
++ * All register addresses are from the Exynos 8890 Note FE port (same SoC
++ * and BCM4359 DTB node as herolte/hero2lte). Not yet tested on a phone.
++ */
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/sysctl.h>
++#include <sys/kauth.h>
++#include <sys/kern_control.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/termios.h>
++#include <sys/proc_internal.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <kern/debug.h>
++#include <machine/machine_routines.h>
++#include <skywalk/os_skywalk_private.h>
++
++/*
++ * Note FE (0432): Bluetooth step 1, read only. The BCM4359's Bluetooth half sits on UART1 (0x14c20000, "btdefault"
++ * pins gpe0-0..3 function 2, IRQ SPI 0x1b0) with BT_REG_ON on gpj1-7 (PERIC1 pins 0x14cc0000, bank +0x60), BT_WAKE on
++ * gpi2-3 (0x10e60000 +0x20) and HOST_WAKE on gpa2-3 (ALIVE 0x10580000 +0x40), from the phone's own DTB (bluetooth node,
++ * compatible broadcom,bcm4359). Bank stride 0x20 as 0211/heroaudio's GPE6 0x40 / GPE2 0xa0. Clocks (Samsung's pwrcal for
++ * the 8890): CMU_TOP 0x10570000 mux 0x354 / div 0x4b4 / enable 0x960 of SCLK_PERIC1_UART1; CMU_PERIC1 0x14c80000 mux
++ * 0x224 (SCLK_UART1_USER), CG_CTRL_VAL 0x800 bit 13 (PCLK_UART1) and 0x860 bit 0 (SCLK_UART1), manual 0x1800/0x1860,
++ * Q-state 0x2424. `sysctl kern.herolte_bt=1` (root) logs the clocks and pins; =2 also the UART's registers, but only
++ * when both of its clocks read as on (a gated block can stop the bus). Nothing is written. Klog `HEROLTE BT:`.
++ */
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++static int herolte_bt_last;
++
++static uint32_t
++herolte_bt_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static void
++herolte_bt_bank(const char *name, vm_offset_t base, uint32_t off, unsigned pin)
++{
++	uint32_t con = herolte_bt_rd(base, off), dat = herolte_bt_rd(base, off + 4), pud = herolte_bt_rd(base, off + 8);
++	printf("HEROLTE BT: %s con %#x dat %#x pud %#x drv %#x conpdn %#x pudpdn %#x; pin %u: func %u level %u pull %u\n",
++	    name, con, dat, pud, herolte_bt_rd(base, off + 0xc), herolte_bt_rd(base, off + 0x10), herolte_bt_rd(base, off + 0x14), pin,
++	    (con >> (4 * pin)) & 0xf, (dat >> pin) & 1, (pud >> (4 * pin)) & 0xf);
++}
++
++/*
++ * Note FE (0433): Bluetooth steps 2 and 3, on `sysctl kern.herolte_bt=3..5` (root). The writes are UART1's own registers,
++ * the four UART pins and the chip's BT_WAKE / BT_REG_ON pins (read-modify-write of the one pin's fields each).
++ *   3  UART1 up: its clock rate worked out from BUS0_PLL (PLL_CON0 M/P/S from the 26 MHz crystal, the TOP muxes, the
++ *      UART1 divider), gpe0-0..3 to function 2 with pull-up (the DTB's "btdefault"), 115200 8N1 by polling (UBRDIV
++ *      div/16-1, UFRACVAL div&15, Samsung's samsung.c), every interrupt masked, and 16 bytes through the UART's own
++ *      loopback (UCON bit 5): no chip involved
++ *   4  ... the chip powered as Samsung's bcm43xx.c does: BT_WAKE (gpi2-3) output high, BT_REG_ON (gpj1-7) output low,
++ *      10 ms, high, 100 ms, then RTS/CTS flow control on (UMCON bit 4); what it sends by itself is logged
++ *   5  ... HCI over H4 at 115200: HCI_Reset, Read Local Version (Broadcom is manufacturer 0x000f), Read Local Name: the
++ *      chip's ROM answering. No firmware is sent yet.
++ * kern.herolte_bt=6 powers the chip off again (BT_REG_ON low).
++ */
++static uint64_t
++herolte_bt_rate(vm_offset_t top)
++{
++	uint32_t con0 = herolte_bt_rd(top, 0x100), m = (con0 >> 16) & 0x3ff, pdiv = (con0 >> 8) & 0x3f, sdiv = con0 & 7;
++	uint64_t pll = pdiv ? 26000000ull * m / ((uint64_t)pdiv << sdiv) : 0;
++	uint64_t r = (herolte_bt_rd(top, 0x200) >> 12) & 1 ? pll : 26000000ull;          /* TOP_MUX_BUS0_PLL: OSC or the PLL */
++	if ((herolte_bt_rd(top, 0x220) >> 12) & 1) {                                     /* TOP_MUX_SCLK_BUS0_PLL: /2 */
++		r /= 2;
++	}
++	uint32_t sel = (herolte_bt_rd(top, 0x354) >> 12) & 3;                            /* 0 BUS0, 1 BUS1, 2-3 OSC */
++	if (sel >= 2) {
++		r = 26000000ull;
++	} else if (sel == 1) {
++		r = 0;                                                               /* BUS1: not worked out here */
++	}
++	r /= (herolte_bt_rd(top, 0x4b4) & 0xf) + 1;
++	printf("HEROLTE BT: BUS0_PLL con0 %#x (M %u P %u S %u) = %llu Hz; mux %#x sclk mux %#x uart1 sel %u -> %llu Hz\n",
++	    con0, m, pdiv, sdiv, pll, herolte_bt_rd(top, 0x200), herolte_bt_rd(top, 0x220), sel, r);
++	return r;
++}
++
++static void
++herolte_bt_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++
++static void
++herolte_bt_pin(vm_offset_t base, uint32_t bank, unsigned pin, int func, int pud, int level)
++{
++	if (level >= 0) {
++		uint32_t dat = herolte_bt_rd(base, bank + 4);
++		herolte_bt_wr(base, bank + 4, level ? (dat | (1u << pin)) : (dat & ~(1u << pin)));
++	}
++	if (pud >= 0) {
++		uint32_t v = herolte_bt_rd(base, bank + 8);
++		herolte_bt_wr(base, bank + 8, (v & ~(0xfu << (4 * pin))) | ((uint32_t)pud << (4 * pin)));
++	}
++	if (func >= 0) {
++		uint32_t v = herolte_bt_rd(base, bank);
++		herolte_bt_wr(base, bank, (v & ~(0xfu << (4 * pin))) | ((uint32_t)func << (4 * pin)));
++	}
++}
++
++static unsigned
++herolte_bt_uart_read(vm_offset_t uart, uint8_t *buf, unsigned max, unsigned wait_us, unsigned want)
++{
++	unsigned n = 0;
++	for (unsigned t = 0; t < wait_us && n < max; ) {
++		uint32_t st = herolte_bt_rd(uart, 0x18);
++		if ((st & 0xff) || (st & (1u << 8))) {
++			buf[n++] = (uint8_t)herolte_bt_rd(uart, 0x24);
++			if (want && n >= want) {
++				break;
++			}
++			continue;
++		}
++		delay(20);
++		t += 20;
++	}
++	return n;
++}
++
++static bool
++herolte_bt_uart_write(vm_offset_t uart, const uint8_t *buf, unsigned n)
++{
++	for (unsigned i = 0; i < n; i++) {
++		unsigned t = 0;
++		while (herolte_bt_rd(uart, 0x18) & (1u << 24)) {
++			if ((t += 10) > 100000) {
++				return false;
++			}
++			delay(10);
++		}
++		herolte_bt_wr(uart, 0x20, buf[i]);
++	}
++	return true;
++}
++
++static void
++herolte_bt_hex(const char *what, const uint8_t *b, unsigned n)
++{
++	char line[3 * 48 + 1];
++	unsigned k = 0;
++	for (unsigned i = 0; i < n && i < 48; i++) {
++		static const char hx[] = "0123456789abcdef";
++		line[k++] = hx[b[i] >> 4];
++		line[k++] = hx[b[i] & 15];
++		line[k++] = ' ';
++	}
++	line[k] = 0;
++	printf("HEROLTE BT: %s (%u bytes): %s%s\n", what, n, line, n > 48 ? "..." : "");
++}
++
++/* One HCI command, its Command Complete back (event 0x0e for this opcode); returns the event's length or 0. */
++static unsigned
++herolte_bt_hci(vm_offset_t uart, uint16_t opcode, uint8_t *ev, unsigned max)
++{
++	uint8_t cmd[4] = { 0x01, (uint8_t)opcode, (uint8_t)(opcode >> 8), 0 };
++	if (!herolte_bt_uart_write(uart, cmd, 4)) {
++		printf("HEROLTE BT: HCI %#06x: TX stuck (CTS low?)\n", opcode);
++		return 0;
++	}
++	unsigned n = herolte_bt_uart_read(uart, ev, 3, 2000000, 3);
++	if (n == 3 && ev[0] == 0x04) {
++		n += herolte_bt_uart_read(uart, ev + 3, MIN((unsigned)ev[2], max - 3), 500000, ev[2]);
++	}
++	char what[40];
++	snprintf(what, sizeof(what), "HCI %#06x ->", opcode);
++	herolte_bt_hex(what, ev, n);
++	return n;
++}
++
++static void herolte_bt_patch(vm_offset_t uart);
++
++static void
++herolte_bt_up(int level, vm_offset_t top, vm_offset_t pins, vm_offset_t pins_i, vm_offset_t uart)
++{
++	if (level == 6) {
++		herolte_bt_pin(pins, 0x60, 7, 1, -1, 0);
++		printf("HEROLTE BT: BT_REG_ON low (chip off)\n");
++		return;
++	}
++	uint64_t rate = herolte_bt_rate(top);
++	if (rate < 1843200 || rate > 1000000000ull) {
++		printf("HEROLTE BT: clock rate %llu Hz unusable, stopping\n", rate);
++		return;
++	}
++	for (unsigned pin = 0; pin < 4; pin++) {
++		herolte_bt_pin(pins, 0x00, pin, 2, 3, -1);
++	}
++	herolte_bt_wr(uart, 0x38, 0xf);                     /* UINTM: all masked */
++	herolte_bt_wr(uart, 0x30, 0xf);                     /* UINTP: cleared */
++	herolte_bt_wr(uart, 0x08, 0x7);                     /* UFCON: FIFO on, both reset */
++	delay(100);
++	herolte_bt_wr(uart, 0x08, 0x1);
++	herolte_bt_wr(uart, 0x00, 0x3);                     /* ULCON: 8N1 */
++	herolte_bt_wr(uart, 0x0c, 0);                       /* UMCON: no flow control yet */
++	uint64_t div = rate / 115200;
++	herolte_bt_wr(uart, 0x28, (uint32_t)(div / 16 - 1));
++	herolte_bt_wr(uart, 0x2c, (uint32_t)(div & 15));
++	herolte_bt_wr(uart, 0x04, 0x5 | (1u << 5));         /* UCON: RX/TX by the CPU, loopback */
++	printf("HEROLTE BT: uart1 115200 from %llu Hz: UBRDIV %u UFRACVAL %u\n", rate, (unsigned)(div / 16 - 1),
++	    (unsigned)(div & 15));
++	uint8_t out[16], in[64];
++	for (unsigned i = 0; i < 16; i++) {
++		out[i] = (uint8_t)(0xa5 ^ (i * 17));
++	}
++	bool tx = herolte_bt_uart_write(uart, out, 16);
++	unsigned got = herolte_bt_uart_read(uart, in, sizeof(in), 50000, 16);
++	printf("HEROLTE BT: loopback: tx %s, %u of 16 back, %s\n", tx ? "ok" : "stuck", got,
++	    got == 16 && !memcmp(in, out, 16) ? "MATCH" : "mismatch");
++	herolte_bt_wr(uart, 0x04, 0x5);                     /* loopback off */
++	herolte_bt_wr(uart, 0x08, 0x7);
++	delay(100);
++	herolte_bt_wr(uart, 0x08, 0x1);
++	if (level < 4) {
++		return;
++	}
++	herolte_bt_pin(pins_i, 0x20, 3, 1, -1, 1);          /* BT_WAKE output high */
++	herolte_bt_pin(pins, 0x60, 7, 1, -1, 0);            /* BT_REG_ON output low */
++	delay(10000);
++	herolte_bt_pin(pins, 0x60, 7, -1, -1, 1);           /* BT_REG_ON high */
++	delay(100000);
++	herolte_bt_wr(uart, 0x0c, 1u << 4);                 /* UMCON: auto RTS/CTS */
++	printf("HEROLTE BT: chip powered: BT_REG_ON dat %#x, UMSTAT %#x (bit 0 = CTS)\n", herolte_bt_rd(pins, 0x64),
++	    herolte_bt_rd(uart, 0x1c));
++	got = herolte_bt_uart_read(uart, in, sizeof(in), 200000, 0);
++	herolte_bt_hex("chip said by itself", in, got);
++	if (level < 5) {
++		return;
++	}
++	uint8_t ev[260];
++	herolte_bt_hci(uart, 0x0c03, ev, sizeof(ev));                       /* HCI_Reset */
++	unsigned n = herolte_bt_hci(uart, 0x1001, ev, sizeof(ev));           /* Read Local Version */
++	if (n >= 15 && ev[1] == 0x0e) {
++		printf("HEROLTE BT: version: status %u hci %u rev %#x lmp %u manufacturer %#x lmp_sub %#x\n", ev[6], ev[7],
++		    ev[8] | ev[9] << 8, ev[10], ev[11] | ev[12] << 8, ev[13] | ev[14] << 8);
++	}
++	n = herolte_bt_hci(uart, 0x0c14, ev, sizeof(ev));                    /* Read Local Name */
++	if (n > 7 && ev[1] == 0x0e) {
++		char name[64];
++		unsigned k = 0;
++		for (unsigned i = 7; i < n && k < sizeof(name) - 1 && ev[i]; i++) {
++			name[k++] = (ev[i] >= 32 && ev[i] < 127) ? (char)ev[i] : '?';
++		}
++		name[k] = 0;
++		printf("HEROLTE BT: local name \"%s\"\n", name);
++	}
++	if (level >= 7) {
++		herolte_bt_patch(uart);
++	}
++}
++
++/*
++ * Note FE (0434): Bluetooth step 4, the chip's patch. The bot writes the phone's own bcm4359C0_murata.hcd (VENDOR
++ * firmware/, put in the drop zone) to kern.herolte_bt_fw; kern.herolte_bt=7 then does steps 3-5 and sends it as Linux's
++ * btbcm.c does: Download Minidriver (0xfc2e), 50 ms, every record of the file (u16 opcode, u8 length, data) as one HCI
++ * command answered before the next (the last is Launch_RAM, 0xfc4e), 250 ms, HCI_Reset, Read Local Version / Name
++ * again: the LMP subversion and name are then the patch's. Still 115200 (about 6 s for 59 KB).
++ */
++static uint8_t *herolte_bt_fw_buf;
++static uint32_t herolte_bt_fw_len;
++
++static void
++herolte_bt_patch(vm_offset_t uart)
++{
++	uint8_t ev[260];
++	if (!herolte_bt_fw_buf || herolte_bt_fw_len < 3) {
++		printf("HEROLTE BT: no patch loaded (kern.herolte_bt_fw)\n");
++		return;
++	}
++	/* check the file first: records must end exactly at its end */
++	uint32_t at = 0, records = 0;
++	while (at + 3 <= herolte_bt_fw_len) {
++		at += 3 + herolte_bt_fw_buf[at + 2];
++		records++;
++	}
++	if (at != herolte_bt_fw_len) {
++		printf("HEROLTE BT: patch malformed (%u records, ends at %u of %u)\n", records, at, herolte_bt_fw_len);
++		return;
++	}
++	if (herolte_bt_hci(uart, 0xfc2e, ev, sizeof(ev)) < 7 || ev[6] != 0) {
++		printf("HEROLTE BT: Download Minidriver refused\n");
++		return;
++	}
++	delay(50000);
++	uint32_t sent = 0, bad = 0;
++	for (at = 0; at + 3 <= herolte_bt_fw_len; ) {
++		uint16_t op = (uint16_t)(herolte_bt_fw_buf[at] | herolte_bt_fw_buf[at + 1] << 8);
++		uint8_t len = herolte_bt_fw_buf[at + 2];
++		uint8_t hdr = 0x01;
++		if (!herolte_bt_uart_write(uart, &hdr, 1) || !herolte_bt_uart_write(uart, herolte_bt_fw_buf + at, 3u + len)) {
++			printf("HEROLTE BT: patch TX stuck at record %u\n", sent);
++			return;
++		}
++		unsigned n = herolte_bt_uart_read(uart, ev, 3, 2000000, 3);
++		if (n == 3 && ev[0] == 0x04) {
++			n += herolte_bt_uart_read(uart, ev + 3, ev[2], 500000, ev[2]);
++		}
++		if (n < 7 || ev[1] != 0x0e || (ev[4] | ev[5] << 8) != op || ev[6] != 0) {
++			if (bad++ < 3) {
++				char what[48];
++				snprintf(what, sizeof(what), "patch record %u op %#06x ->", sent, op);
++				herolte_bt_hex(what, ev, n);
++			}
++			if (n == 0) {
++				printf("HEROLTE BT: no answer, stopping the patch at record %u of %u\n", sent, records);
++				return;
++			}
++		}
++		at += 3u + len;
++		sent++;
++	}
++	printf("HEROLTE BT: patch sent: %u of %u records, %u odd answers\n", sent, records, bad);
++	delay(250000);
++	herolte_bt_hci(uart, 0x0c03, ev, sizeof(ev));
++	unsigned n = herolte_bt_hci(uart, 0x1001, ev, sizeof(ev));
++	if (n >= 15 && ev[1] == 0x0e) {
++		printf("HEROLTE BT: after patch: hci %u rev %#x lmp %u manufacturer %#x lmp_sub %#x\n", ev[7],
++		    ev[8] | ev[9] << 8, ev[10], ev[11] | ev[12] << 8, ev[13] | ev[14] << 8);
++	}
++	n = herolte_bt_hci(uart, 0x0c14, ev, sizeof(ev));
++	if (n > 7 && ev[1] == 0x0e) {
++		char name[64];
++		unsigned k = 0;
++		for (unsigned i = 7; i < n && k < sizeof(name) - 1 && ev[i]; i++) {
++			name[k++] = (ev[i] >= 32 && ev[i] < 127) ? (char)ev[i] : '?';
++		}
++		name[k] = 0;
++		printf("HEROLTE BT: after patch: local name \"%s\"\n", name);
++	}
++}
++
++static int
++herolte_bt_fw_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	if (req->newptr == USER_ADDR_NULL) {
++		int len = (int)herolte_bt_fw_len;
++		return SYSCTL_OUT(req, &len, sizeof(len));
++	}
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	if (req->newlen < 3 || req->newlen > 256 * 1024) {
++		return EINVAL;
++	}
++	uint8_t *buf = kalloc_data(req->newlen, Z_WAITOK);
++	if (!buf) {
++		return ENOMEM;
++	}
++	int error = SYSCTL_IN(req, buf, req->newlen);
++	if (error) {
++		kfree_data(buf, req->newlen);
++		return error;
++	}
++	if (herolte_bt_fw_buf) {
++		kfree_data(herolte_bt_fw_buf, herolte_bt_fw_len);
++	}
++	herolte_bt_fw_buf = buf;
++	herolte_bt_fw_len = (uint32_t)req->newlen;
++	printf("HEROLTE BT: patch file loaded, %u bytes\n", herolte_bt_fw_len);
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, herolte_bt_fw, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, herolte_bt_fw_sysctl, "S", "HEROLTE: the Bluetooth chip's .hcd patch (root writes it)");
++
++/*
++ * Note FE (0435): Bluetooth step 5, iOS's transport with the bridge in the kernel. `sysctl kern.herolte_bt=8` (root)
++ * does steps 2-4 (UART, power, the chip's patch), then registers the kernel controls an iPhone X's UART Bluetooth has
++ * and starts the bridge thread. The controls and the Skywalk kernel-pipe channel are ios-guacamole's 0220-0222
++ * (sweet_btuart.c, OnePlus 7 Pro; reverse engineering in its research/bluetooth/transport.md): BlueTool connects to
++ * PF_SYSTEM "com.apple.uart.bluetooth", bluetoothd's H4BC transport to "com.apple.uart.sk.bluetooth" and asks it for a
++ * channel (setsockopt 0x800c5414, getsockopt 0x40105412 = nexus UUID, os_channel_create); termios options are kept
++ * and answered. Where guacamole joins them to a userland bridge (btbridge over /dev/pmem, a CPU-polling process), here
++ * the bridge is a kernel thread on UART1 that sleeps 1 ms when there is nothing to move. The chip is a real Broadcom,
++ * so unlike guacamole's Qualcomm almost everything goes to it. Answered here (guacamole's findings, NOTES.md
++ * 2026-11-09): BlueTool's download and link commands (0xfc18 baud, 0xfc2e/0xfc4c/0xfc4e the patch, 0xfc27 sleep mode,
++ * 0xfc45 UART clock: the chip already runs our patch at 115200), LE_Read_Periodic_Advertiser_List_Size 0x204a (it
++ * switches the chip to extended advertising, where bluetoothd's legacy LE scan is refused). Rewritten on the way back:
++ * Read_Local_Version as BlueTool's BCM4357B1 (HCI/LMP 9, manufacturer 0x000f, subversion 0x420e: getChipset picks its
++ * D22 boot script by it), Read_Local_Supported_Commands octet 18 bits 2-3 (Write_Default_Erroneous_Data_Reporting,
++ * which bluetoothd otherwise fails locally), and any Command Complete with status 0x01 (unknown command: Apple's own
++ * vendor commands) turned into success with the first parameter echoed and 15 zero bytes (bcm_vsc.c asserts on a
++ * reply that has only a status). Klog `HEROLTE BT:` (connects, channel, counters every 60 s, the first 40 commands).
++ */
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++
++static LCK_GRP_DECLARE(hbt_grp, "herolte_bt");
++static LCK_MTX_DECLARE(hbt_lock, &hbt_grp);
++static vm_offset_t hbt_uart;
++static bool hbt_running;
++static kern_ctl_ref hbt_ios_ref, hbt_sk_ref, hbt_ios_cur;
++static u_int32_t hbt_ios_unit;
++static struct termios hbt_termios;
++static uint64_t hbt_to_chip, hbt_to_ios, hbt_lost, hbt_local, hbt_fixed, hbt_resync;
++static unsigned hbt_logged;
++#define HBT_TXQ 32768
++static uint8_t hbt_txq[HBT_TXQ];                /* iOS -> chip, not yet parsed */
++static size_t hbt_txq_len;
++static uint8_t hbt_vsc_sub[1024];               /* first parameter of the last vendor command per OCF */
++
++/* ---- guacamole 0222: the Skywalk kernel-pipe channel for bluetoothd ---- */
++#define HBT_OPT_CHANNEL_OPEN   0x800c5414u
++#define HBT_OPT_CHANNEL_UUID   0x40105412u
++#define HBT_SLOT_SIZE          2048
++#define HBT_RING_SLOTS         64
++#define HBT_PENDING            (64 * 1024)
++static nexus_controller_t hbt_ncd;
++static uuid_t hbt_prov_uuid, hbt_inst_uuid;
++static kern_pbufpool_t hbt_pp;
++static kern_channel_ring_t hbt_rxring, hbt_txring;
++static bool hbt_chan;
++static uint8_t hbt_pending[HBT_PENDING];
++static size_t hbt_pend_head, hbt_pend_len;
++static void hbt_from_ios(const void *buf, size_t n);
++
++static errno_t
++hbt_pre_connect(__unused kern_nexus_provider_t nxprov, __unused proc_t p, __unused kern_nexus_t nexus,
++    __unused nexus_port_t port, __unused kern_channel_t channel, __unused void **ch_ctx)
++{
++	return 0;
++}
++
++static errno_t
++hbt_connected(__unused kern_nexus_provider_t nxprov, __unused kern_nexus_t nexus, __unused kern_channel_t channel)
++{
++	printf("HEROLTE BT: channel connected\n");
++	return 0;
++}
++
++static void
++hbt_pre_disconnect(__unused kern_nexus_provider_t nxprov, __unused kern_nexus_t nexus, __unused kern_channel_t channel)
++{
++}
++
++static void
++hbt_disconnected(__unused kern_nexus_provider_t nxprov, __unused kern_nexus_t nexus, __unused kern_channel_t channel)
++{
++	printf("HEROLTE BT: channel disconnected\n");
++}
++
++static errno_t
++hbt_ring_init(__unused kern_nexus_provider_t nxprov, __unused kern_nexus_t nexus, __unused kern_channel_t channel,
++    kern_channel_ring_t ring, boolean_t is_tx_ring, __unused void **ring_ctx)
++{
++	lck_mtx_lock(&hbt_lock);
++	if (is_tx_ring) {
++		hbt_txring = ring;
++	} else {
++		hbt_rxring = ring;
++	}
++	lck_mtx_unlock(&hbt_lock);
++	return 0;
++}
++
++static void
++hbt_ring_fini(__unused kern_nexus_provider_t nxprov, __unused kern_nexus_t nexus, kern_channel_ring_t ring)
++{
++	lck_mtx_lock(&hbt_lock);
++	if (hbt_rxring == ring) {
++		hbt_rxring = NULL;
++	} else if (hbt_txring == ring) {
++		hbt_txring = NULL;
++	}
++	lck_mtx_unlock(&hbt_lock);
++}
++
++static errno_t
++hbt_sync_tx(__unused kern_nexus_provider_t nxprov, __unused kern_nexus_t nexus, kern_channel_ring_t tx_ring,
++    __unused uint32_t flags)
++{
++	kern_channel_slot_t pslot = NULL, slot = kern_channel_get_next_slot(tx_ring, NULL, NULL);
++	struct kern_channel_ring_stat_increment stats = {};
++	while (slot != NULL) {
++		kern_packet_t ph = kern_channel_slot_get_packet(tx_ring, slot);
++		pslot = slot;
++		slot = kern_channel_get_next_slot(tx_ring, slot, NULL);
++		if (ph == 0) {
++			continue;
++		}
++		kern_buflet_t buf = kern_packet_get_next_buflet(ph, NULL);
++		uint8_t *addr = buf ? (uint8_t *)kern_buflet_get_data_address(buf) : NULL;
++		if (addr == NULL) {
++			continue;
++		}
++		addr += kern_buflet_get_data_offset(buf);
++		size_t len = MIN(kern_packet_get_data_length(ph), HBT_SLOT_SIZE);
++		hbt_from_ios(addr, len);
++		stats.kcrsi_slots_transferred++;
++		stats.kcrsi_bytes_transferred += len;
++	}
++	if (pslot != NULL) {
++		kern_channel_advance_slot(tx_ring, pslot);
++		kern_channel_increment_ring_stats(tx_ring, &stats);
++		(void) kern_channel_reclaim(tx_ring);
++	}
++	return 0;
++}
++
++static errno_t
++hbt_sync_rx(__unused kern_nexus_provider_t nxprov, __unused kern_nexus_t nexus, kern_channel_ring_t rx_ring,
++    __unused uint32_t flags)
++{
++	struct kern_channel_ring_stat_increment stats = {};
++	(void) kern_channel_reclaim(rx_ring);
++	if (kern_channel_available_slot_count(rx_ring) == 0) {
++		return 0;
++	}
++	struct kern_pbufpool *pp = rx_ring->ckr_pp;
++	kern_channel_slot_t pslot = NULL, slot = kern_channel_get_next_slot(rx_ring, NULL, NULL);
++	while (slot != NULL) {
++		kern_packet_t ph = 0;
++		if (hbt_pend_len == 0 || kern_pbufpool_alloc_nosleep(pp, 1, &ph) != 0) {
++			break;
++		}
++		kern_buflet_t buf = kern_packet_get_next_buflet(ph, NULL);
++		uint8_t *addr = buf ? (uint8_t *)kern_buflet_get_data_address(buf) : NULL;
++		if (addr == NULL) {
++			kern_pbufpool_free(pp, ph);
++			break;
++		}
++		size_t n = 0;
++		lck_mtx_lock(&hbt_lock);
++		while (n < HBT_SLOT_SIZE && n < PP_BUF_SIZE_DEF(pp) && hbt_pend_len > 0) {
++			size_t run = MIN(MIN(hbt_pend_len, HBT_PENDING - hbt_pend_head),
++			    MIN((size_t)HBT_SLOT_SIZE, (size_t)PP_BUF_SIZE_DEF(pp)) - n);
++			memcpy(addr + n, hbt_pending + hbt_pend_head, run);
++			n += run;
++			hbt_pend_head = (hbt_pend_head + run) % HBT_PENDING;
++			hbt_pend_len -= run;
++		}
++		lck_mtx_unlock(&hbt_lock);
++		kern_buflet_set_data_offset(buf, 0);
++		kern_buflet_set_data_length(buf, (uint32_t)n);
++		kern_packet_finalize(ph);
++		if (kern_channel_slot_attach_packet(rx_ring, slot, ph) != 0) {
++			kern_pbufpool_free(pp, ph);
++			break;
++		}
++		stats.kcrsi_slots_transferred++;
++		stats.kcrsi_bytes_transferred += n;
++		pslot = slot;
++		slot = kern_channel_get_next_slot(rx_ring, slot, NULL);
++	}
++	if (pslot != NULL) {
++		kern_channel_advance_slot(rx_ring, pslot);
++		kern_channel_increment_ring_stats(rx_ring, &stats);
++	}
++	return 0;
++}
++
++static errno_t
++hbt_channel_open(void)
++{
++	errno_t e;
++	if (hbt_ncd == NULL) {
++		uuid_t dom;
++		nexus_attr_t nxa = NULL;
++		struct kern_nexus_provider_init prov = {
++			.nxpi_version = KERN_NEXUS_DOMAIN_PROVIDER_CURRENT_VERSION,
++			.nxpi_flags = NXPIF_VIRTUAL_DEVICE,
++			.nxpi_pre_connect = hbt_pre_connect,
++			.nxpi_connected = hbt_connected,
++			.nxpi_pre_disconnect = hbt_pre_disconnect,
++			.nxpi_disconnected = hbt_disconnected,
++			.nxpi_ring_init = hbt_ring_init,
++			.nxpi_ring_fini = hbt_ring_fini,
++			.nxpi_sync_tx = hbt_sync_tx,
++			.nxpi_sync_rx = hbt_sync_rx,
++		};
++		if ((e = kern_nexus_controller_create(&hbt_ncd)) != 0) {
++			hbt_ncd = NULL;
++			return e;
++		}
++		if ((e = kern_nexus_get_default_domain_provider(NEXUS_TYPE_KERNEL_PIPE, &dom)) != 0 ||
++		    (e = kern_nexus_attr_create(&nxa)) != 0) {
++			return e;
++		}
++		kern_nexus_attr_set(nxa, NEXUS_ATTR_SLOT_BUF_SIZE, HBT_SLOT_SIZE);
++		kern_nexus_attr_set(nxa, NEXUS_ATTR_TX_SLOTS, HBT_RING_SLOTS);
++		kern_nexus_attr_set(nxa, NEXUS_ATTR_RX_SLOTS, HBT_RING_SLOTS);
++		e = kern_nexus_controller_register_provider(hbt_ncd, dom, (const uint8_t *)"com.herolte.nexus.bt.kpipe",
++		    &prov, sizeof(prov), nxa, &hbt_prov_uuid);
++		kern_nexus_attr_destroy(nxa);
++		if (e != 0) {
++			kern_nexus_controller_destroy(hbt_ncd);
++			hbt_ncd = NULL;
++			return e;
++		}
++	}
++	if (hbt_chan) {
++		return 0;
++	}
++	struct kern_pbufpool_init ppi;
++	bzero(&ppi, sizeof(ppi));
++	ppi.kbi_version = KERN_PBUFPOOL_CURRENT_VERSION;
++	ppi.kbi_flags = KBIF_VIRTUAL_DEVICE | KBIF_QUANTUM;
++	ppi.kbi_packets = HBT_RING_SLOTS * 4;
++	ppi.kbi_bufsize = HBT_SLOT_SIZE;
++	ppi.kbi_buf_seg_size = skmem_usr_buf_seg_size;
++	ppi.kbi_max_frags = 1;
++	(void) snprintf((char *)ppi.kbi_name, sizeof(ppi.kbi_name), "com.herolte.kpipe.bt");
++	if ((e = kern_pbufpool_create(&ppi, &hbt_pp, NULL)) != 0) {
++		hbt_pp = NULL;
++		return e;
++	}
++	struct kern_nexus_init init;
++	bzero(&init, sizeof(init));
++	init.nxi_version = KERN_NEXUS_CURRENT_VERSION;
++	init.nxi_tx_pbufpool = hbt_pp;
++	if ((e = kern_nexus_controller_alloc_provider_instance(hbt_ncd, hbt_prov_uuid, NULL, NULL, &hbt_inst_uuid,
++	    &init)) != 0) {
++		kern_pbufpool_destroy(hbt_pp);
++		hbt_pp = NULL;
++		return e;
++	}
++	nexus_port_t port = NEXUS_PORT_KERNEL_PIPE_CLIENT;
++	if ((e = kern_nexus_controller_bind_provider_instance(hbt_ncd, hbt_inst_uuid, &port, proc_selfpid(), NULL, NULL,
++	    0, NEXUS_BIND_PID)) != 0) {
++		kern_nexus_controller_free_provider_instance(hbt_ncd, hbt_inst_uuid);
++		uuid_clear(hbt_inst_uuid);
++		kern_pbufpool_destroy(hbt_pp);
++		hbt_pp = NULL;
++		return e;
++	}
++	lck_mtx_lock(&hbt_lock);
++	hbt_pend_head = hbt_pend_len = 0;
++	hbt_chan = true;
++	lck_mtx_unlock(&hbt_lock);
++	printf("HEROLTE BT: channel open for pid %d\n", proc_selfpid());
++	return 0;
++}
++
++static void
++hbt_channel_close(void)
++{
++	lck_mtx_lock(&hbt_lock);
++	bool was = hbt_chan;
++	hbt_chan = false;
++	lck_mtx_unlock(&hbt_lock);
++	if (!was) {
++		return;
++	}
++	if (kern_nexus_controller_free_provider_instance(hbt_ncd, hbt_inst_uuid) == 0 && hbt_pp != NULL) {
++		kern_pbufpool_destroy(hbt_pp);
++		hbt_pp = NULL;
++	}
++	uuid_clear(hbt_inst_uuid);
++	printf("HEROLTE BT: channel closed\n");
++}
++
++/* chip -> iOS: bluetoothd's channel, else the latest socket */
++static void
++hbt_to_ios_bytes(const uint8_t *buf, size_t n)
++{
++	lck_mtx_lock(&hbt_lock);
++	bool channel = hbt_chan && hbt_ios_cur == hbt_sk_ref;
++	kern_ctl_ref ref = hbt_ios_cur;
++	u_int32_t unit = hbt_ios_unit;
++	kern_channel_ring_t rx = hbt_rxring;
++	if (channel) {
++		size_t room = HBT_PENDING - hbt_pend_len, k = MIN(n, room);
++		for (size_t i = 0; i < k; i++) {
++			hbt_pending[(hbt_pend_head + hbt_pend_len + i) % HBT_PENDING] = buf[i];
++		}
++		hbt_pend_len += k;
++		hbt_lost += n - k;
++		hbt_to_ios += k;
++	}
++	lck_mtx_unlock(&hbt_lock);
++	if (channel) {
++		if (rx != NULL) {
++			kern_channel_notify(rx, 0);
++		}
++	} else if (unit == 0 || ctl_enqueuedata(ref, unit, (void *)(uintptr_t)buf, n, 0) != 0) {
++		hbt_lost += n;
++	} else {
++		hbt_to_ios += n;
++	}
++}
++
++/* iOS -> the bridge thread's queue */
++static void
++hbt_from_ios(const void *buf, size_t n)
++{
++	lck_mtx_lock(&hbt_lock);
++	size_t k = MIN(n, HBT_TXQ - hbt_txq_len);
++	memcpy(hbt_txq + hbt_txq_len, buf, k);
++	hbt_txq_len += k;
++	hbt_lost += n - k;
++	lck_mtx_unlock(&hbt_lock);
++	thread_wakeup((event_t)&hbt_txq_len);
++}
++
++static void
++hbt_complete(uint16_t op, const uint8_t *params, unsigned n)
++{
++	uint8_t ev[64] = { 0x04, 0x0e, (uint8_t)(4 + n), 0x01, (uint8_t)op, (uint8_t)(op >> 8), 0x00 };
++	if (n > sizeof(ev) - 7) {
++		n = sizeof(ev) - 7;
++	}
++	if (n) {
++		memcpy(ev + 7, params, n);
++	}
++	hbt_local++;
++	hbt_to_ios_bytes(ev, 7 + n);
++}
++
++/* one command from iOS: answered here or sent to the chip */
++static void
++hbt_command(const uint8_t *p, size_t len)
++{
++	uint16_t op = (uint16_t)(p[1] | p[2] << 8);
++	bool local = op == 0xfc18 || op == 0xfc2e || op == 0xfc4c || op == 0xfc4e || op == 0xfc27 || op == 0xfc45;
++	if (hbt_logged < 40 && op != 0xfc4c) {
++		hbt_logged++;
++		herolte_bt_hex(local ? "iOS cmd (answered here)" : "iOS cmd", p, (unsigned)len);
++	}
++	if (local) {
++		hbt_complete(op, NULL, 0);
++		return;
++	}
++	if (op == 0x204a) {
++		uint8_t size = 3;
++		hbt_complete(op, &size, 1);
++		return;
++	}
++	if ((op >> 10) == 0x3f) {
++		hbt_vsc_sub[op & 0x3ff] = len > 4 ? p[4] : 0;
++	}
++	if (herolte_bt_uart_write(hbt_uart, p, (unsigned)len)) {
++		hbt_to_chip += len;
++	} else {
++		hbt_lost += len;
++	}
++}
++
++/* one event from the chip, fixed where iOS expects an Apple chip, then to iOS */
++static uint32_t hbt_ev[256], hbt_le[32];     /* events from the chip by code, LE meta (0x3e) by subevent */
++static uint16_t hbt_fake_op[32];            /* commands the chip refused (status 1), answered as success */
++static uint32_t hbt_fake_n[32];
++static unsigned hbt_scan_logged;
++
++static void
++hbt_count_fake(uint16_t op)
++{
++	for (int i = 0; i < 32; i++) {
++		if (hbt_fake_op[i] == op || hbt_fake_n[i] == 0) {
++			hbt_fake_op[i] = op;
++			hbt_fake_n[i]++;
++			return;
++		}
++	}
++}
++
++static void
++hbt_event(uint8_t *p, size_t len)
++{
++	hbt_ev[p[1]]++;
++	if (p[1] == 0x3e && len >= 4 && p[3] < 32) {
++		hbt_le[p[3]]++;
++	}
++	if (p[1] == 0x0e && len >= 7) {
++		uint16_t op = (uint16_t)(p[4] | p[5] << 8);
++		/* LE scan parameters/enable (legacy and extended): what the chip says */
++		if ((op == 0x200b || op == 0x200c || op == 0x2041 || op == 0x2042) && hbt_scan_logged < 40) {
++			hbt_scan_logged++;
++			printf("HEROLTE BT: LE scan command %#06x: chip status %#04x\n", op, p[6]);
++		}
++		if (op == 0x1001 && len >= 15 && p[6] == 0) {
++			p[7] = 9;
++			p[10] = 9;
++			p[11] = 0x0f;
++			p[12] = 0x00;
++			p[13] = 0x0e;
++			p[14] = 0x42;
++			hbt_fixed++;
++		} else if (op == 0x1002 && len >= 7 + 19 && p[6] == 0) {
++			p[7 + 18] |= 0x0c;
++			hbt_fixed++;
++		} else if (p[6] == 0x01) {
++			uint8_t params[16] = { (op >> 10) == 0x3f ? hbt_vsc_sub[op & 0x3ff] : 0 };
++			if (hbt_logged < 40) {
++				hbt_logged++;
++				printf("HEROLTE BT: chip: unknown command %#06x -> success for iOS\n", op);
++			}
++			hbt_fixed++;
++			hbt_count_fake(op);
++			hbt_complete(op, params, sizeof(params));
++			return;
++		}
++	}
++	hbt_to_ios_bytes(p, len);
++}
++
++/* bytes of one H4 stream (either way): the length of the first complete packet, 0 if incomplete, -1 if junk */
++static long
++hbt_h4_len(const uint8_t *b, size_t n, bool from_chip)
++{
++	if (n < 1) {
++		return 0;
++	}
++	switch (b[0]) {
++	case 0x01:
++		return from_chip ? -1 : (n < 4 ? 0 : (n < 4u + b[3] ? 0 : 4 + b[3]));
++	case 0x02:
++		if (n < 5) {
++			return 0;
++		}
++		{
++			size_t l = (size_t)(b[3] | b[4] << 8);
++			if (l > 4096) {
++				return -1;
++			}
++			return n < 5 + l ? 0 : (long)(5 + l);
++		}
++	case 0x03:
++		return n < 4 ? 0 : (n < 4u + b[3] ? 0 : 4 + b[3]);
++	case 0x04:
++		return !from_chip ? -1 : (n < 3 ? 0 : (n < 3u + b[2] ? 0 : 3 + b[2]));
++	default:
++		return -1;
++	}
++}
++
++static void
++hbt_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	static uint8_t cmd[HBT_TXQ], rx[8192];
++	size_t cmd_len = 0, rx_len = 0;
++	uint64_t last_report = mach_absolute_time(), ns;
++	for (;;) {
++		bool busy = false;
++		lck_mtx_lock(&hbt_lock);
++		size_t k = MIN(hbt_txq_len, sizeof(cmd) - cmd_len);
++		memcpy(cmd + cmd_len, hbt_txq, k);
++		memmove(hbt_txq, hbt_txq + k, hbt_txq_len - k);
++		hbt_txq_len -= k;
++		lck_mtx_unlock(&hbt_lock);
++		cmd_len += k;
++		for (;;) {
++			long l = hbt_h4_len(cmd, cmd_len, false);
++			if (l == 0) {
++				break;
++			}
++			if (l < 0) {
++				memmove(cmd, cmd + 1, --cmd_len);
++				hbt_resync++;
++				continue;
++			}
++			if (cmd[0] == 0x01) {
++				hbt_command(cmd, (size_t)l);
++			} else if (herolte_bt_uart_write(hbt_uart, cmd, (unsigned)l)) {
++				hbt_to_chip += (uint64_t)l;
++			}
++			memmove(cmd, cmd + l, cmd_len - (size_t)l);
++			cmd_len -= (size_t)l;
++			busy = true;
++		}
++		unsigned got = herolte_bt_uart_read(hbt_uart, rx + rx_len, (unsigned)(sizeof(rx) - rx_len), 1, 0);
++		rx_len += got;
++		busy = busy || got;
++		for (;;) {
++			long l = hbt_h4_len(rx, rx_len, true);
++			if (l == 0) {
++				break;
++			}
++			if (l < 0) {
++				memmove(rx, rx + 1, --rx_len);
++				hbt_resync++;
++				continue;
++			}
++			if (rx[0] == 0x04) {
++				hbt_event(rx, (size_t)l);
++			} else {
++				hbt_to_ios_bytes(rx, (size_t)l);
++			}
++			memmove(rx, rx + l, rx_len - (size_t)l);
++			rx_len -= (size_t)l;
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - last_report, &ns);
++		if (ns > 60ull * NSEC_PER_SEC) {
++			last_report = mach_absolute_time();
++			printf("HEROLTE BT: bridge: %llu bytes to the chip, %llu to iOS, %llu answered here, %llu fixed, "
++			    "%llu lost, %llu resyncs\n", hbt_to_chip, hbt_to_ios, hbt_local, hbt_fixed, hbt_lost, hbt_resync);
++			char line[256];
++			int o = 0;
++			line[0] = 0;
++			for (int e = 0; e < 256 && o < (int)sizeof(line) - 16; e++) {
++				if (hbt_ev[e] && e != 0x3e) {
++					o += snprintf(line + o, sizeof(line) - (size_t)o, " %02x:%u", e, hbt_ev[e]);
++				}
++			}
++			for (int e = 0; e < 32 && o < (int)sizeof(line) - 16; e++) {
++				if (hbt_le[e]) {
++					o += snprintf(line + o, sizeof(line) - (size_t)o, " le%02x:%u", e, hbt_le[e]);
++				}
++			}
++			printf("HEROLTE BT: events from the chip (code:count, leNN = LE subevent):%s\n", line);
++			o = 0;
++			line[0] = 0;
++			for (int i = 0; i < 32 && hbt_fake_n[i] && o < (int)sizeof(line) - 16; i++) {
++				o += snprintf(line + o, sizeof(line) - (size_t)o, " %04x:%u", hbt_fake_op[i], hbt_fake_n[i]);
++			}
++			printf("HEROLTE BT: refused by the chip, success for iOS (opcode:count):%s\n", line);
++		}
++		if (!busy) {
++			assert_wait_timeout((event_t)&hbt_txq_len, THREAD_UNINT, 1000, NSEC_PER_USEC);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++}
++
++static errno_t
++hbt_ios_connect(kern_ctl_ref ref, struct sockaddr_ctl *sac, __unused void **info)
++{
++	char who[32] = "";
++	proc_selfname(who, sizeof(who));
++	lck_mtx_lock(&hbt_lock);
++	hbt_ios_unit = sac->sc_unit;
++	hbt_ios_cur = ref;
++	lck_mtx_unlock(&hbt_lock);
++	printf("HEROLTE BT: %s connected to %s (unit %u)\n", who, ref == hbt_sk_ref ? "uart.sk" : "uart", sac->sc_unit);
++	return 0;
++}
++
++static errno_t
++hbt_ios_disconnect(kern_ctl_ref ref, u_int32_t unit, __unused void *info)
++{
++	lck_mtx_lock(&hbt_lock);
++	if (hbt_ios_unit == unit && hbt_ios_cur == ref) {
++		hbt_ios_unit = 0;
++	}
++	lck_mtx_unlock(&hbt_lock);
++	if (ref == hbt_sk_ref) {
++		hbt_channel_close();
++	}
++	printf("HEROLTE BT: unit %u disconnected (%llu bytes to the chip, %llu to iOS, %llu lost)\n", unit, hbt_to_chip,
++	    hbt_to_ios, hbt_lost);
++	return 0;
++}
++
++static errno_t
++hbt_ios_send(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *info, mbuf_t m, __unused int flags)
++{
++	char buf[512];
++	size_t len = mbuf_pkthdr_len(m), off = 0;
++	while (off < len) {
++		size_t n = MIN(len - off, sizeof(buf));
++		if (mbuf_copydata(m, off, n, buf) != 0) {
++			break;
++		}
++		hbt_from_ios(buf, n);
++		off += n;
++	}
++	mbuf_freem(m);
++	return 0;
++}
++
++static errno_t
++hbt_ios_setopt(kern_ctl_ref ref, __unused u_int32_t unit, __unused void *info, int opt, void *data, size_t len)
++{
++	if ((u_int32_t)opt == HBT_OPT_CHANNEL_OPEN) {
++		errno_t e = ref == hbt_sk_ref ? hbt_channel_open() : ENOTSUP;
++		if (e != 0) {
++			printf("HEROLTE BT: channel open failed: %d\n", e);
++		}
++		return e;
++	}
++	if (data != NULL && len == sizeof(hbt_termios)) {
++		lck_mtx_lock(&hbt_lock);
++		memcpy(&hbt_termios, data, len);
++		lck_mtx_unlock(&hbt_lock);
++	}
++	return 0;
++}
++
++static errno_t
++hbt_ios_getopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *info, int opt, void *data,
++    size_t *len)
++{
++	if ((u_int32_t)opt == HBT_OPT_CHANNEL_UUID) {
++		if (data == NULL) {
++			*len = sizeof(uuid_t);
++			return 0;
++		}
++		if (!hbt_chan || *len < sizeof(uuid_t)) {
++			return ENXIO;
++		}
++		uuid_copy(data, hbt_inst_uuid);
++		*len = sizeof(uuid_t);
++		return 0;
++	}
++	if (data == NULL) {
++		*len = sizeof(hbt_termios);
++		return 0;
++	}
++	size_t n = MIN(*len, sizeof(hbt_termios));
++	lck_mtx_lock(&hbt_lock);
++	memcpy(data, &hbt_termios, n);
++	lck_mtx_unlock(&hbt_lock);
++	*len = n;
++	return 0;
++}
++
++static void
++herolte_bt_service(vm_offset_t uart)
++{
++	if (hbt_running) {
++		printf("HEROLTE BT: transport already running\n");
++		return;
++	}
++	hbt_uart = uart;
++	hbt_termios.c_cflag = CS8 | CREAD | CLOCAL;
++	hbt_termios.c_ispeed = hbt_termios.c_ospeed = 115200;
++	struct kern_ctl_reg ios = {
++		.ctl_name = "com.apple.uart.bluetooth",
++		.ctl_flags = CTL_FLAG_REG_SOCK_STREAM,
++		.ctl_sendsize = 64 * 1024,
++		.ctl_recvsize = 64 * 1024,
++		.ctl_connect = hbt_ios_connect,
++		.ctl_disconnect = hbt_ios_disconnect,
++		.ctl_send = hbt_ios_send,
++		.ctl_setopt = hbt_ios_setopt,
++		.ctl_getopt = hbt_ios_getopt,
++	};
++	struct kern_ctl_reg sk = ios;
++	strlcpy(sk.ctl_name, "com.apple.uart.sk.bluetooth", sizeof(sk.ctl_name));
++	errno_t e1 = ctl_register(&ios, &hbt_ios_ref);
++	errno_t e2 = ctl_register(&sk, &hbt_sk_ref);
++	thread_t th;
++	kern_return_t kr = kernel_thread_start(hbt_thread, NULL, &th);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(th);
++		hbt_running = true;
++	}
++	printf("HEROLTE BT: transport: com.apple.uart.bluetooth (%d), com.apple.uart.sk.bluetooth (%d), bridge thread %d\n",
++	    e1, e2, kr);
++}
++
++static void
++herolte_bt_probe(int level)
++{
++	static vm_offset_t top, peric1, pins, pins_i, alive, uart;
++	if (!top) {
++		top = ml_io_map(0x10570000u, 0x1000);
++		peric1 = ml_io_map(0x14c80000u, 0x3000);
++		pins = ml_io_map(0x14cc0000u, 0x1000);
++		pins_i = ml_io_map(0x10e60000u, 0x1000);
++		alive = ml_io_map(0x10580000u, 0x1000);
++		uart = ml_io_map(0x14c20000u, 0x1000);
++	}
++	if (!top || !peric1 || !pins || !pins_i || !alive || !uart) {
++		printf("HEROLTE BT: map failed\n");
++		return;
++	}
++	uint32_t pclk = herolte_bt_rd(peric1, 0x800), sclk = herolte_bt_rd(peric1, 0x860);
++	printf("HEROLTE BT: TOP uart1 mux %#x div %#x enable %#x\n", herolte_bt_rd(top, 0x354), herolte_bt_rd(top, 0x4b4),
++	    herolte_bt_rd(top, 0x960));
++	printf("HEROLTE BT: PERIC1 mux_user %#x aclk66_user %#x val %#x (pclk_uart1 %u) sclk %#x man %#x %#x qstate %#x\n",
++	    herolte_bt_rd(peric1, 0x224), herolte_bt_rd(peric1, 0x200), pclk, (pclk >> 13) & 1, sclk, herolte_bt_rd(peric1, 0x1800),
++	    herolte_bt_rd(peric1, 0x1860), herolte_bt_rd(peric1, 0x2424));
++	herolte_bt_bank("gpe0 (uart1 rx/tx/rts/cts)", pins, 0x00, 0);
++	herolte_bt_bank("gpj1 (BT_REG_ON)", pins, 0x60, 7);
++	herolte_bt_bank("gpi2 (BT_WAKE)", pins_i, 0x20, 3);
++	herolte_bt_bank("gpa2 (BT_HOST_WAKE)", alive, 0x40, 3);
++	if (level < 2) {
++		return;
++	}
++	if (!((pclk >> 13) & 1) || !(sclk & 1)) {
++		printf("HEROLTE BT: uart1 clocks off, registers not read\n");
++		return;
++	}
++	for (uint32_t o = 0; o < 0x40; o += 0x10) {
++		printf("HEROLTE BT: uart1 +%#04x: %#x %#x %#x %#x\n", o, herolte_bt_rd(uart, o), herolte_bt_rd(uart, o + 4),
++		    herolte_bt_rd(uart, o + 8), herolte_bt_rd(uart, o + 12));
++	}
++	if (level >= 3) {
++		herolte_bt_up(level == 8 ? 7 : level, top, pins, pins_i, uart);
++	}
++	if (level == 8) {
++		herolte_bt_service(uart);
++	}
++}
++
++static int
++herolte_bt_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int value = herolte_bt_last;
++	int error = sysctl_handle_int(oidp, &value, 0, req);
++	if (error || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	if (value < 1 || value > 8) {
++		return EINVAL;
++	}
++	herolte_bt_last = value;
++	herolte_bt_probe(value);
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, herolte_bt, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, herolte_bt_sysctl, "I", "HEROLTE: Bluetooth (1-2 read only, 3 UART loopback, 4 chip power, 5 HCI version, 6 chip off, 7 + patch, 8 + iOS transport)");
++
++#endif /* ARM64_BOARD_CONFIG_HEROLTE */
