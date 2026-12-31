@@ -73,6 +73,9 @@ done
 # hero-run asks LaunchServices and installd to register the system bundles and the staged apps.
 codesign -s - -f --entitlements "$HERE/test/hero-run.entitlements" "$OUT/hero-run"
 
+# hero-logd (dropped as "logd", with logd.key): the logs over Wi-Fi.
+$CC -O2 -Wall -o "$OUT/hero-logd" "$HERE/test/hero-logd.c"
+codesign -s - -f "$OUT/hero-logd"
 # hero-oslog (dropped as hero-run's test): iOS's own log, read from logd's store, into the kernel's log.
 $CC -O2 -Wall -fobjc-arc -o "$OUT/hero-oslog" "$HERE/test/hero-oslog.m" -framework Foundation
 codesign -s - -f --entitlements "$HERE/test/hero-oslog.entitlements" "$OUT/hero-oslog"

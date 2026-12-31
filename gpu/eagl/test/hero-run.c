@@ -1080,6 +1080,27 @@ haptics_ringer_log(void)
    notify_cancel(token);
 }
 
+/*
+ * The log server (test/hero-logd.c), only when the drop zone has logd and logd.key. Its own session, so that it
+ * stays when this job ends (not checked on a phone).
+ */
+static void
+start_logd(void)
+{
+   struct stat st;
+   if (stat(DROP_DIR "logd", &st) != 0 || stat(DROP_DIR "logd.key", &st) != 0)
+      return;
+   chmod(DROP_DIR "logd", 0755);
+   posix_spawnattr_t at;
+   posix_spawnattr_init(&at);
+   posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID);
+   char *argv[] = { DROP_DIR "logd", NULL };
+   pid_t pid;
+   int err = posix_spawn(&pid, argv[0], NULL, &at, argv, environ);
+   posix_spawnattr_destroy(&at);
+   herodrm_log("hero-run: logd: %s %d", err ? "error" : "pid", err ? err : pid);
+}
+
 static void *
 haptics_probe(__unused void *unused)
 {
@@ -1128,6 +1149,7 @@ main(int main_argc, char **main_argv)
 {
    if (main_argc > 1 && strcmp(main_argv[1], "--register-apps") == 0)
       return register_apps(main_argc, main_argv);
+   start_logd();
    disable_bluetooth_audio();
    install_audio_plugin();
    install_metal_plugin();
