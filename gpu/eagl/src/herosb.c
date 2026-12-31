@@ -9,6 +9,7 @@
 #include <objc/runtime.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -272,9 +273,108 @@ name_fast_charge(void *unused)
       legible_set_string_was != NULL);
 }
 
+/*
+ * Control Center's flashlight, to the kernel's torch (hw.herolte_torch, patch 0436, boot-arg herotorch=1). iOS drives the
+ * torch through the camera, which is not here. SpringBoard's SBUIFlashlightController is hooked by the selectors it
+ * has; the ones found are logged. Never run on a phone.
+ */
+static bool torch_on, torch_ticking;
+
+static bool
+torch_write(int level)
+{
+   return sysctlbyname("hw.herolte_torch", NULL, NULL, &level, sizeof(level)) == 0;
+}
+
+/* The chip has its own timer, so the light is asked for again while it is meant to be on. */
+static void
+torch_again(void *unused)
+{
+   torch_ticking = torch_on;
+   if (!torch_on)
+      return;
+   torch_write(4);
+   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, torch_again);
+}
+
+static void
+torch_switch(bool on)
+{
+   torch_on = on && torch_write(4);
+   if (!on)
+      torch_write(0);
+   if (torch_on && !torch_ticking)
+      torch_again(NULL);
+   herodrm_log("herosb: torch %s: %s", on ? "on" : "off", torch_on == on ? "done" : "refused");
+}
+
+static void
+torch_set_level(id self, SEL cmd, unsigned long level)
+{
+   torch_switch(level != 0);
+}
+
+static unsigned long
+torch_level_now(id self, SEL cmd)
+{
+   return torch_on ? 1 : 0;
+}
+
+static void
+torch_turn_on(id self, SEL cmd, id reason)
+{
+   torch_switch(true);
+}
+
+static void
+torch_turn_off(id self, SEL cmd, id reason)
+{
+   torch_switch(false);
+}
+
+static bool
+torch_available(id self, SEL cmd)
+{
+   return true;
+}
+
+static void
+hook_torch(void *unused)
+{
+   Class c = objc_getClass("SBUIFlashlightController");
+   if (!c) {
+      herodrm_log("herosb: torch: no SBUIFlashlightController");
+      return;
+   }
+   unsigned n = 0;
+   Method *all = class_copyMethodList(c, &n);
+   for (unsigned i = 0; i < n; i++)
+      herodrm_log("herosb: torch: has %s", sel_getName(method_getName(all[i])));
+   free(all);
+   const struct {
+      const char *name;
+      IMP imp;
+   } hooks[] = {
+      { "setLevel:", (IMP)torch_set_level },
+      { "level", (IMP)torch_level_now },
+      { "turnFlashlightOnForReason:", (IMP)torch_turn_on },
+      { "turnFlashlightOffForReason:", (IMP)torch_turn_off },
+      { "isAvailable", (IMP)torch_available },
+   };
+   for (unsigned i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
+      Method m = class_getInstanceMethod(c, sel_registerName(hooks[i].name));
+      if (m)
+         method_setImplementation(m, hooks[i].imp);
+   }
+}
+
 __attribute__((constructor)) static void
 herosb_start(void)
 {
+   int torch = 0;
+   size_t size = sizeof(torch);
+   if (sysctlbyname("hw.herolte_torch", &torch, &size, NULL, 0) == 0 && torch >= 0)
+      dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, hook_torch);
    if (access(DROP_DIR "fastcharge.off", F_OK) != 0)
       dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, name_fast_charge);
    if (access(DROP_DIR "fps.off", F_OK) != 0) {

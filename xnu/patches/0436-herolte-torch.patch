@@ -1,0 +1,126 @@
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -1156,3 +1156,122 @@
+ 	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_HEROLTE */
++
++/*
++ * (0436) The rear torch, never run on a phone. From Samsung's kernel (universal8890, hero2lte): the flash LEDs are the
++ * sub PMIC S2MPB02 at 0x59 on HSI2C9 0x13680000, pins GPD1-4/5 function 2 without pulls; the torch LED is set by I2C
++ * alone (leds-s2mpb02.c): FLED_CTRL1 0x12 (bit 3 low-voltage mode, cleared; bits 7:6 = 11 torch on, 00 off), current
++ * FLED_CUR1 0x14 bits 3:0 (20 mA steps; Samsung uses 9), timer FLED_TIME1 0x15 bits 3:0. Off unless boot-arg
++ * herotorch=1. sysctl hw.herolte_torch: -1 not enabled, 0 off, 1..9 that current. The controller's clock gate (CMU_PERIC0 0x800 bit 13)
++ * is only read; nothing is touched while it is off. The chip's own timer may put the light out after some seconds.
++ */
++#include <sys/sysctl.h>
++
++#define TORCH_HSI2C_PA          0x13680000u
++#define TORCH_CMU_PA            0x13610000u
++#define TORCH_CMU_GATE          0x0800
++#define TORCH_CMU_GATE_HSI2C9   (1u << 13)
++#define TORCH_ADDR              0x59u
++#define TORCH_REG_ID            0x00
++#define TORCH_REG_CTRL1         0x12
++#define TORCH_REG_CUR1          0x14
++#define TORCH_REG_TIME1         0x15
++
++static vm_offset_t torch_i2c, torch_cmu, torch_pins;
++static int torch_level;
++
++/* Both with fg_bus_mtx held and the torch's controller in fg_i2c. */
++static bool
++torch_get(uint8_t reg, uint8_t *value)
++{
++	return fg_message(false, &reg, 1, false) && fg_message(true, value, 1, true);
++}
++
++static bool
++torch_update(uint8_t reg, uint8_t value, uint8_t mask)
++{
++	uint8_t old = 0;
++	if (!torch_get(reg, &old)) {
++		return false;
++	}
++	uint8_t b[2] = { reg, (uint8_t)((old & ~mask) | (value & mask)) };
++	return fg_message(false, b, 2, true);
++}
++
++static int
++torch_set(int level)
++{
++	lck_mtx_lock(&fg_bus_mtx);
++	if (!torch_cmu) {
++		torch_cmu = ml_io_map(TORCH_CMU_PA, 0x1000);
++	}
++	if (!torch_i2c) {
++		torch_i2c = ml_io_map(TORCH_HSI2C_PA, 0x1000);
++	}
++	if (!torch_pins) {
++		torch_pins = ml_io_map(FG_PINS_PA, 0x1000);
++	}
++	if (!torch_cmu || !torch_i2c || !torch_pins ||
++	    !(fg_rd(torch_cmu, TORCH_CMU_GATE) & TORCH_CMU_GATE_HSI2C9)) {
++		lck_mtx_unlock(&fg_bus_mtx);
++		printf("HEROLTE TORCH: not mapped, or HSI2C9's clock is off\n");
++		return ENXIO;
++	}
++	vm_offset_t bus = fg_i2c;
++	uint8_t slave = fg_addr, id = 0;
++	fg_i2c = torch_i2c;
++	fg_addr = TORCH_ADDR;
++	static bool ready;
++	if (!ready) {
++		uint32_t con = fg_rd(torch_pins, FG_GPD1);
++		printf("HEROLTE TORCH: GPD1 con=%#x pud=%#x (as found)\n", con, fg_rd(torch_pins, FG_GPD1 + 8));
++		fg_wr(torch_pins, FG_GPD1 + 8, fg_rd(torch_pins, FG_GPD1 + 8) & ~0xf00u);
++		fg_wr(torch_pins, FG_GPD1, (con & ~0x00ff0000u) | 0x00220000u);
++		fg_bus_init();
++		ready = true;
++	}
++	bool ok = torch_get(TORCH_REG_ID, &id);         /* no write unless the chip answers */
++	if (ok && level > 0) {
++		ok = torch_update(TORCH_REG_CTRL1, 0, 0x08) &&
++		    torch_update(TORCH_REG_CUR1, (uint8_t)level, 0x0f) &&
++		    torch_update(TORCH_REG_TIME1, 0x0f, 0x0f) &&
++		    torch_update(TORCH_REG_CTRL1, 0xc0, 0xc0);
++	} else if (ok) {
++		ok = torch_update(TORCH_REG_CTRL1, 0, 0xc0);
++	}
++	fg_i2c = bus;
++	fg_addr = slave;
++	lck_mtx_unlock(&fg_bus_mtx);
++	if (level != torch_level || !ok) {
++		printf("HEROLTE TORCH: level %d %s (chip id %#x)\n", level, ok ? "set" : "failed", id);
++	}
++	if (ok) {
++		torch_level = level;
++	}
++	return ok ? 0 : EIO;
++}
++
++/* Any process may write it (the Control Center hook is in SpringBoard), only with herotorch=1. */
++static int
++torch_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int on = 0, value = torch_level;
++	PE_parse_boot_argn("herotorch", &on, sizeof(on));
++	if (on != 1) {
++		value = -1;             /* reads as -1 while off, so nothing hooks it */
++	}
++	int err = sysctl_handle_int(oidp, &value, 0, req);
++	if (err || !req->newptr) {
++		return err;
++	}
++	if (on != 1) {
++		return ENOTSUP;
++	}
++	if (value < 0 || value > 9) {
++		return EINVAL;
++	}
++	return torch_set(value);
++}
++SYSCTL_PROC(_hw, OID_AUTO, herolte_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, torch_sysctl, "I", "Rear torch: 0 off, 1..9");
