@@ -110,6 +110,18 @@ jobs:
         run: |
           test -f build.log || exit 0
           kernel="dxb/fakeroot/System/Library/Kernels/kernel.$(echo "$KERNEL_CONFIG" | tr A-Z a-z).$(echo "$MACHINE_CONFIG" | tr A-Z a-z)"
+          python3 - build.log <<'PY'
+      import re, sys
+      lines = open(sys.argv[1], errors='replace').read().splitlines()
+      clean = [re.sub(r'\x1b\[[0-9;]*m', '', l) for l in lines]
+      skip_re = re.compile(r'(?=.*(?:Skipping patch|already exists in working directory|patch does not apply))(?=.*(?:xnu/patches/)?04\d\d-[^\s]+\.patch)', re.I)
+      skipped = [l for l in clean if skip_re.search(l)]
+      if skipped:
+          esc = lambda t: t.replace('%', '%25').replace('\r', '').replace('\n', '%0A')
+          for l in skipped[:15]:
+              print('::error title=skipped-patch::' + esc(l[:900]))
+          sys.exit(2)
+      PY
           if [ -f "$kernel" ]; then echo "kernel built: $kernel"; exit 0; fi
           python3 - build.log <<'PY'
           import re, sys
