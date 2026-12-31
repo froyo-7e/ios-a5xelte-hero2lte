@@ -1,0 +1,59 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+
+--- a/bsd/dev/herolte_gpu.c
+
++++ b/bsd/dev/herolte_gpu.c
+
+@@ -3898,2 +3898,26 @@
+
+ 		}
+
++		uint32_t bcm_on = 0;          /* (0435) Stage 1 off by default */
+
++		uint32_t bcm_bus_pa = 0;
+
++		uint32_t bcm_clk_gate = 0;
+
++		PE_parse_boot_argn("herolte_bcm4773", &bcm_on, sizeof(bcm_on));
+
++		if (bcm_on) {
+
++			PE_parse_boot_argn("herolte_bcm4773_bus", &bcm_bus_pa, sizeof(bcm_bus_pa));
+
++			PE_parse_boot_argn("herolte_bcm4773_clk_gate", &bcm_clk_gate, sizeof(bcm_clk_gate));
+
++			if (bcm_bus_pa == 0) {
+
++				printf("HEROLTE BCM4773: skipped (missing herolte_bcm4773_bus)\n");
+
++			} else {
+
++				extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
++				vm_offset_t map = ml_io_map(bcm_bus_pa, 0x1000);
+
++				if (!map) {
+
++					printf("HEROLTE BCM4773: ml_io_map failed for %#x\n", bcm_bus_pa);
+
++				} else if (bcm_clk_gate == 0) {
+
++					printf("HEROLTE BCM4773: mapped %#llx, clock gate unverified (read-only skip)\n",
+
++					    (unsigned long long)map);
+
++				} else {
+
++					volatile uint32_t *reg = (volatile uint32_t *)map;
+
++					printf("HEROLTE BCM4773: map=%#llx r0=%#x r4=%#x r8=%#x\n",
+
++					    (unsigned long long)map, reg[0], reg[1], reg[2]);
+
++				}
+
++			}
+
++		}
+
+ 		return 0;
