@@ -1,15 +1,3 @@
-diff --git a/bsd/conf/files b/bsd/conf/files
-index de83cfb..269e6e1 100644
---- a/bsd/conf/files
-+++ b/bsd/conf/files
-@@ -109,6 +109,7 @@ bsd/dev/a5xelte_emmc.c			standard
- bsd/dev/herolte_ufs.c			standard
- bsd/dev/herolte_touch.c			standard
- bsd/dev/herolte_battery.c		standard
-+bsd/dev/herolte_shub.c		standard
- bsd/dev/herolte_gpu.c			standard
- bsd/dev/herolte_bt_hci.c		standard
- bsd/dev/herolte_drop.c			standard
 diff --git a/bsd/dev/herolte_bcm_shub.h b/bsd/dev/herolte_bcm_shub.h
 new file mode 100644
 index 0000000..ee0236d
