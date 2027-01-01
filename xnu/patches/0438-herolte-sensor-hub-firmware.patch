@@ -1,0 +1,442 @@
+diff --git a/bsd/dev/herolte_shub.c b/bsd/dev/herolte_shub.c
+index 581b969..851afc5 100644
+--- a/bsd/dev/herolte_shub.c
++++ b/bsd/dev/herolte_shub.c
+@@ -13,7 +13,10 @@
+  *   oscillator, which is what is selected here)
+  *
+  * Off unless boot-arg shub=N: 1 reads clocks and pins and touches nothing; 2 also powers the chip and sets the SPI up;
+- * 3 also asks the chip's ROM for its version. No firmware is loaded. Afterwards the chip goes back to standby.
++ * 3 also asks the chip's ROM for its version.
++ * (0438) 4 loads the firmware patch from /private/var/herolte/shub/patch.bin (made by gpu/shub-firmware.py from Samsung's
++ * bbd_patch_file_lucky.h; it goes to the chip's RAM only); 5 asks the application which sensors it has; 6 turns them on
++ * and logs samples for a minute (shub_secs=N). Afterwards the chip goes back to standby.
+  * The chip's supply is not touched (which rail feeds it is not known). Started by the audio thread with the haptic
+  * motor (heroaudio=3). Log lines: "HEROLTE SHUB:".
+  */
+@@ -23,6 +26,12 @@
+ #include <libkern/libkern.h>
+ #include <mach/mach_time.h>
+ #include <pexpert/pexpert.h>
++#include <kern/kalloc.h>
++#include <sys/param.h>
++#include <sys/fcntl.h>
++#include <sys/proc.h>
++#include <sys/kauth.h>
++#include <sys/vnode_internal.h>
+ #include "herolte_bcm_shub.h"
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+@@ -78,7 +87,19 @@ void herolte_shub_start(void);
+ #define VERSION_MS              250
+ #define VERSION_TRIES           3
+ #define RELIABLE_MS             500
+-#define RELIABLE_TRIES          4
++#define RELIABLE_TRIES          10
++#define START_MS                40
++#define SSP_MS                  400
++#define INIT_DONE_MS            1000
++#define ACK_EVERY               100
++
++#define PATCH_PATH              "/private/var/herolte/shub/patch.bin"
++#define PATCH_MAX               (640u * 1024)
++#define PATCH_ENTRY             0x00800001u     /* <PatchAddress=> of bbd_patch_file_lucky.h */
++#define PATCH_CHECK             0xF4            /* lucky's first record, before any write: a check, not sent */
++#define ASIC_LUCKY              0x004774A1u     /* <AsicVersion=> of the same */
++#define ACC_POSITION            7               /* ssp-acc-position, ssp-mag-position of the S7's device tree */
++#define MAG_POSITION            4
+ 
+ static vm_offset_t spi, cmu, gpio1, alive, gpio0;
+ static uint8_t txf[SHUB_SSI_FRAME + 8], rxf[SHUB_SSI_FRAME + 8], sbuf[2 * SHUB_TL_MAX + 64];
+@@ -90,7 +111,7 @@ static uint64_t bytes_in;
+ static struct {
+ 	uint8_t tx_seq, tx_rel, rx_seq, rx_rel, rel_acked;
+ 	bool rx_rel_any, rel_ack_seen, rel_nacked, synced;
+-	unsigned packets, bad;
++	unsigned packets, bad, unacked;
+ } tl;
+ 
+ static struct {
+@@ -326,7 +347,7 @@ ssi_rx(void)
+ static bool
+ ssi_tx(const uint8_t *p, size_t m)
+ {
+-	static uint8_t pending[256];
++	static uint8_t pending[SHUB_SSI_PAYLOAD];
+ 	size_t left = m;
+ 
+ 	if (m > sizeof(pending)) {
+@@ -405,8 +426,11 @@ exchange(const uint8_t *p, size_t n)
+ 	while (ok && host_req() && frames++ < 64) {
+ 		ok = ssi_rx() && pay_ack();
+ 	}
+-	if (ok && n > 0) {
+-		ok = ssi_tx(p, n) && pay_ack();
++	for (size_t at = 0; ok && at < n;) {
++		size_t chunk = n - at > SHUB_SSI_PAYLOAD - 8 ? SHUB_SSI_PAYLOAD - 8 : n - at;
++
++		ok = ssi_tx(p + at, chunk) && pay_ack();
++		at += chunk;
+ 		while (ok && host_req() && frames++ < 64) {
+ 			ok = ssi_rx() && pay_ack();
+ 		}
+@@ -437,6 +461,11 @@ send_packet(uint16_t flags, const uint8_t *payload, uint16_t size, bool reliable
+ 	struct shub_pkt p = { .seq = tl.tx_seq, .flags = flags, .payload = payload, .size = size };
+ 	size_t n;
+ 
++	if (!(flags & SHUB_F_INTERNAL) && tl.unacked > 0) {
++		p.flags |= SHUB_F_ACK;
++		p.detail[0] = tl.rx_seq;
++		tl.unacked = 0;
++	}
+ 	if (reliable) {
+ 		p.flags |= SHUB_F_RELIABLE;
+ 		p.detail[1] = tl.tx_rel;
+@@ -449,6 +478,83 @@ send_packet(uint16_t flags, const uint8_t *payload, uint16_t size, bool reliable
+ 	return exchange(sbuf, n);
+ }
+ 
++static struct shub_ssp_rx ssprx;
++
++static struct {
++	bool init_done, answered;
++	uint16_t answer_opts, answer_len;
++	uint8_t answer[16];
++	unsigned frames, frame_errors;
++	uint64_t found;
++} ssp;
++
++static struct {
++	unsigned count;
++	uint64_t logged_at;
++} seen[SSP_SENSORS];
++
++static void
++on_sample(__unused void *ctx, const struct shub_sample *s)
++{
++	if (s->sensor >= SSP_SENSORS) {
++		return;
++	}
++	unsigned n = ++seen[s->sensor].count;
++	if (n > 3 && mach_absolute_time() < seen[s->sensor].logged_at) {
++		return;
++	}
++	seen[s->sensor].logged_at = deadline_ms(2000);
++	uint8_t b[12] = { 0 };
++	memcpy(b, s->data, s->size > sizeof(b) ? sizeof(b) : s->size);
++	printf("HEROLTE SHUB: sensor %u sample %u (%u bytes): %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x; "
++	    "as s16 %d %d %d\n", s->sensor, n, s->size, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11],
++	    (int16_t)shub_le16(b), (int16_t)shub_le16(b + 2), (int16_t)shub_le16(b + 4));
++}
++
++static void
++on_text(__unused void *ctx, const uint8_t *p, size_t n)
++{
++	char text[128];
++	size_t k = 0;
++
++	for (size_t i = 0; i < n && k + 1 < sizeof(text); i++) {
++		text[k++] = p[i] >= 0x20 && p[i] < 0x7f ? (char)p[i] : '.';
++	}
++	text[k] = 0;
++	printf("HEROLTE SHUB: hub says: %s\n", text);
++}
++
++static void
++ssp_stream(void)
++{
++	uint16_t opts;
++	const uint8_t *d;
++	size_t n, used;
++	int k;
++
++	while ((k = shub_ssp_rx_peek(&ssprx, &opts, &d, &n, &used)) != SSP_RX_NONE) {
++		if (k == SSP_RX_DATA) {
++			struct shub_frame_counts c = { 0 };
++			int r = shub_ssp_frame(d, n, &c, NULL, on_sample, on_text);
++
++			ssp.frames++;
++			if (c.init_done) {
++				ssp.init_done = true;
++			}
++			if (r != SSP_FRAME_OK && ssp.frame_errors++ < 8) {
++				printf("HEROLTE SHUB: a data frame of %zu bytes stopped at %zu\n", n, (size_t)c.stopped_at);
++			}
++		} else {
++			ssp.answered = true;
++			ssp.answer_opts = opts;
++			ssp.answer_len = (uint16_t)(n < sizeof(ssp.answer) ? n : sizeof(ssp.answer));
++			memcpy(ssp.answer, d, ssp.answer_len);
++			ssprx.want_read = 0;
++		}
++		shub_ssp_rx_consume(&ssprx, used);
++	}
++}
++
+ static void
+ handle_rpcs(const uint8_t *p, size_t n)
+ {
+@@ -462,6 +568,11 @@ handle_rpcs(const uint8_t *p, size_t n)
+ 			hubver.rom = shub_le32(d + 4);
+ 			hubver.patch = shub_le32(d + 8);
+ 			hubver.seen = true;
++		} else if (id == SHUB_RPC_SENSOR_RSP && len >= 2) {
++			if (shub_le16(d) <= len - 2) {
++				shub_ssp_rx_add(&ssprx, d + 2, shub_le16(d));
++				ssp_stream();
++			}
+ 		} else {
+ 			printf("HEROLTE SHUB: RPC %#x, %u bytes\n", id, len);
+ 		}
+@@ -515,6 +626,9 @@ handle_packet(const uint8_t *raw, size_t len)
+ 		tl.rx_rel = rel;
+ 		tl.rx_rel_any = true;
+ 		owe_ack(SHUB_F_RELIABLE_ACK, rel);
++	} else if (p.size > 0 && ++tl.unacked >= ACK_EVERY) {
++		tl.unacked = 0;
++		owe_ack(0, 0);
+ 	}
+ 	if (p.size > 0) {
+ 		handle_rpcs(p.payload, p.size);
+@@ -576,11 +690,12 @@ send_reliable(const uint8_t *payload, uint16_t size)
+ 	return false;
+ }
+ 
+-static void
++static bool
+ ask_version(void)
+ {
+ 	static const uint8_t req[2] = { SHUB_RPC_VERSION_REQ, 0 };
+ 
++	hubver.seen = false;
+ 	for (int t = 0; t < VERSION_TRIES && !hubver.seen; t++) {
+ 		if (!send_reliable(req, sizeof(req))) {
+ 			printf("HEROLTE SHUB: the version request not acknowledged (try %d)\n", t + 1);
+@@ -588,11 +703,212 @@ ask_version(void)
+ 		pump(VERSION_MS, &hubver.seen);
+ 	}
+ 	if (hubver.seen) {
+-		printf("HEROLTE SHUB: 3: the chip answers: ASIC %#x, ROM %#x, patch level %#x\n", hubver.asic, hubver.rom,
++		printf("HEROLTE SHUB: the chip answers: ASIC %#x, ROM %#x, patch level %#x\n", hubver.asic, hubver.rom,
+ 		    hubver.patch);
+ 	} else {
+-		printf("HEROLTE SHUB: 3: no version\n");
++		printf("HEROLTE SHUB: no version\n");
++	}
++	return hubver.seen;
++}
++
++/* ---- step 4: the firmware patch, into the chip's RAM ------------------------------------------------------------- */
++
++static uint32_t
++read_file(const char *path, void *buf, uint32_t max)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int resid = 0;
++	int error = vnode_open(path, FREAD, 0, 0, &vp, ctx);
++
++	if (error == 0) {
++		error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)max, 0, UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid,
++		    vfs_context_proc(ctx));
++		vnode_close(vp, FREAD, ctx);
++	}
++	if (error != 0) {
++		printf("HEROLTE SHUB: 4: %s: error %d\n", path, error);
++		return 0;
+ 	}
++	return max - (uint32_t)resid;
++}
++
++static bool
++send_patch(const uint8_t *patch, uint32_t size)
++{
++	static uint8_t body[6 + SHUB_PATCH_MAX_RECORD], pay[SHUB_TL_MAX];
++	const uint8_t *data;
++	size_t at = 0, k;
++	uint32_t addr, sent = 0;
++	uint16_t n;
++	struct shub_patch_info info;
++
++	if (size > 3 && patch[0] == PATCH_CHECK) {
++		size_t skip = 3 + (size_t)shub_le16(patch + 1);
++
++		if (skip >= size) {
++			return false;
++		}
++		patch += skip;
++		size -= (uint32_t)skip;
++	}
++	if (!shub_patch_check(patch, size, &info)) {
++		printf("HEROLTE SHUB: 4: not a patch of writes (%u bytes); nothing sent\n", size);
++		return false;
++	}
++	printf("HEROLTE SHUB: 4: %u writes, %u bytes, %#x-%#x\n", info.records, info.bytes, info.lo, info.hi);
++	while (shub_patch_next(patch, size, &at, &addr, &data, &n) == 1) {
++		shub_put32(body, addr);
++		body[4] = (uint8_t)n;
++		body[5] = (uint8_t)(n >> 8);
++		memcpy(body + 6, data, n);
++		k = shub_rpc_put(pay, SHUB_RPC_WRITE_MEM, body, (uint16_t)(6 + n));
++		if (!send_reliable(pay, (uint16_t)k)) {
++			printf("HEROLTE SHUB: 4: write %u of %u (%#x) not acknowledged; stopping\n", sent + 1, info.records, addr);
++			return false;
++		}
++		if (++sent % 100 == 0) {
++			printf("HEROLTE SHUB: 4: %u written\n", sent);
++		}
++	}
++	shub_put32(body, PATCH_ENTRY);
++	k = shub_rpc_put(pay, SHUB_RPC_START_APP, body, 4);
++	printf("HEROLTE SHUB: 4: all %u written; starting at %#x\n", sent, PATCH_ENTRY);
++	(void)send_packet(0, pay, (uint16_t)k, false);
++	return true;
++}
++
++static bool
++load_patch(void)
++{
++	uint32_t force = 0, size = 0;
++
++	PE_parse_boot_argn("shub_force", &force, sizeof(force));
++	if (hubver.asic != ASIC_LUCKY && force != 1) {
++		printf("HEROLTE SHUB: 4: this patch is for ASIC %#x, the chip says %#x: not loaded (shub_force=1 loads it)\n",
++		    ASIC_LUCKY, hubver.asic);
++		return false;
++	}
++	uint8_t *patch = kalloc_data(PATCH_MAX, Z_WAITOK);
++	if (patch == NULL) {
++		return false;
++	}
++	size = read_file(PATCH_PATH, patch, PATCH_MAX);
++	bool ok = size > 0 && size < PATCH_MAX && send_patch(patch, size);
++	kfree_data(patch, PATCH_MAX);
++	if (!ok) {
++		return false;
++	}
++	IOSleep(START_MS);
++	memset(&tl, 0, sizeof(tl));
++	memset(&tlrx, 0, sizeof(tlrx));
++	memset(&owed, 0, sizeof(owed));
++	return autobaud_and_sync() && ask_version();
++}
++
++/* ---- steps 5 and 6: Samsung's sensor protocol ---------------------------------------------------------------------- */
++
++static bool
++ssp_send(const uint8_t *p, uint16_t n)
++{
++	uint8_t pay[16 + 2 + 64], body[2 + 64];
++	size_t k;
++
++	if (n > 64) {
++		return false;
++	}
++	body[0] = (uint8_t)n;
++	body[1] = (uint8_t)(n >> 8);
++	memcpy(body + 2, p, n);
++	k = shub_rpc_put(pay, SHUB_RPC_SENSOR_REQ, body, (uint16_t)(n + 2));
++	return send_packet(0, pay, (uint16_t)k, false);
++}
++
++/* a READ of len bytes into buf, or a WRITE of len from it */
++static bool
++ssp_cmd(uint8_t cmd, uint16_t type, uint8_t *buf, uint16_t len)
++{
++	uint8_t h[9];
++
++	shub_ssp_header(h, cmd, len, type, 0);
++	ssp.answered = false;
++	ssprx.want_read = type == SSP_AP2HUB_READ ? len : 0;
++	if (!ssp_send(h, sizeof(h))) {
++		return false;
++	}
++	pump(SSP_MS, &ssp.answered);
++	if (!ssp.answered || ssp.answer_opts != type) {
++		printf("HEROLTE SHUB: SSP %#x: %s\n", cmd, ssp.answered ? "another answer" : "no answer");
++		ssprx.want_read = 0;
++		return false;
++	}
++	if (type == SSP_AP2HUB_READ) {
++		memcpy(buf, ssp.answer, len < ssp.answer_len ? len : ssp.answer_len);
++		return true;
++	}
++	return ssp_send(buf, len);
++}
++
++static void
++send_time(void)
++{
++	uint8_t m[9 + 8];
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	shub_ssp_header(m, SSP_CURRENT_TIMESTAMP, 8, SSP_AP2HUB_WRITE, 0);
++	for (int i = 0; i < 8; i++) {
++		m[9 + i] = (uint8_t)(ns >> (8 * i));
++	}
++	(void)ssp_send(m, sizeof(m));
++}
++
++static bool
++ssp_init(void)
++{
++	uint8_t b[8] = { 0 };
++
++	pump(INIT_DONE_MS, &ssp.init_done);
++	printf("HEROLTE SHUB: 5: %s\n", ssp.init_done ? "the hub's sensors are set up" : "no \"sensor init done\" yet");
++	if (!ssp_cmd(SSP_WHOAMI, SSP_AP2HUB_READ, b, 1) || b[0] != SSP_WHOAMI_ANSWER) {
++		printf("HEROLTE SHUB: 5: WHOAMI %#x, not 0x55\n", b[0]);
++		return false;
++	}
++	b[0] = ACC_POSITION;
++	b[1] = ACC_POSITION;
++	b[2] = MAG_POSITION;
++	(void)ssp_cmd(SSP_SENSOR_FORMATION, SSP_AP2HUB_WRITE, b, 3);
++	memset(b, 0, sizeof(b));
++	if (ssp_cmd(SSP_SENSOR_SCANNING, SSP_AP2HUB_READ, b, 8)) {
++		ssp.found = (uint64_t)shub_le32(b) | (uint64_t)shub_le32(b + 4) << 32;
++	}
++	printf("HEROLTE SHUB: 5: sensors found: %#llx\n", (unsigned long long)ssp.found);
++	send_time();
++	return ssp.found != 0;
++}
++
++static void
++run(void)
++{
++	static const uint8_t want[] = { SSP_ACCEL, SSP_GYRO, SSP_MAG, SSP_PRESSURE, SSP_PROXIMITY, SSP_LIGHT };
++	uint32_t secs = 60;
++
++	PE_parse_boot_argn("shub_secs", &secs, sizeof(secs));
++	if (secs > 3600) {
++		secs = 3600;
++	}
++	for (unsigned i = 0; i < sizeof(want); i++) {
++		uint8_t b[10] = { want[i] };
++
++		if (!(ssp.found & (1ull << want[i]))) {
++			continue;
++		}
++		shub_put32(b + 1, 200);         /* every 200 ms, no batching */
++		printf("HEROLTE SHUB: 6: sensor %u on: %s\n", want[i],
++		    ssp_cmd(SSP_SENSOR_ADD, SSP_AP2HUB_WRITE, b, sizeof(b)) ? "taken" : "NOT taken");
++	}
++	pump(secs * 1000, NULL);
++	printf("HEROLTE SHUB: 6: %u data frames, %u of them bad\n", ssp.frames, ssp.frame_errors);
+ }
+ 
+ /* ---- the steps ---------------------------------------------------------------------------------------------------- */
+@@ -641,8 +957,10 @@ shub_thread(void *arg, __unused wait_result_t wr_result)
+ 	look("2: powered");
+ 	(void)exchange(NULL, 0);
+ 	printf("HEROLTE SHUB: 2: HOST_REQ %u, MCU_RESP %u, SPI errors %u\n", host_req(), mcu_resp(), spi_errors);
+-	if (steps >= 3 && autobaud_and_sync()) {
+-		ask_version();
++	if (steps >= 3 && autobaud_and_sync() && ask_version()) {
++		if (steps >= 4 && load_patch() && steps >= 5 && ssp_init() && steps >= 6) {
++			run();
++		}
+ 	}
+ 	pin_set(gpio0, BANK_GPB1, 1, false);
+ 	pin_set(gpio1, BANK_GPE6, 4, false);
