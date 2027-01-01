@@ -1,3 +1,15 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index de83cfb..269e6e1 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -109,6 +109,7 @@ bsd/dev/a5xelte_emmc.c			standard
+ bsd/dev/herolte_ufs.c			standard
+ bsd/dev/herolte_touch.c			standard
+ bsd/dev/herolte_battery.c		standard
++bsd/dev/herolte_shub.c		standard
+ bsd/dev/herolte_gpu.c			standard
+ bsd/dev/herolte_bt_hci.c		standard
+ bsd/dev/herolte_drop.c			standard
 diff --git a/bsd/dev/herolte_bcm_shub.h b/bsd/dev/herolte_bcm_shub.h
 new file mode 100644
 index 0000000..ee0236d
@@ -732,6 +744,26 @@ index 0000000..ee0236d
 +}
 +
 +#endif /* HAKIOS_BCM_SHUB_H */
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 4b2dd91..e15e5c5 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -3920,6 +3920,7 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
+ {
+ 	if ((int)(uintptr_t)arg == 3) {
+ 		extern void herolte_haptic_start(void);         /* herolte_battery.c (0339) */
++		extern void herolte_shub_start(void);           /* herolte_shub.c (0437) */
+ 		ha_dev_make();
+ 		/*
+ 		 * (0399) /dev/hakios-mic (0393) appearing changed what the plug-in's open() of it does: before, it always
+@@ -3936,6 +3937,7 @@ hg_audio_thread(void *arg, __unused wait_result_t wr)
+ 			printf("HEROLTE AUDIO: /dev/hakios-mic skipped (herolte_mic=1 makes it)\n");
+ 		}
+ 		herolte_haptic_start();
++		herolte_shub_start();
+ 	}
+ 	hg_msleep(20000);
+ 	vm_offset_t cmu = ml_io_map(HA_CMU_PA, 0x2000);
 diff --git a/bsd/dev/herolte_shub.c b/bsd/dev/herolte_shub.c
 new file mode 100644
 index 0000000..581b969
