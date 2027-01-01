@@ -1,7 +1,7 @@
 # Sensor hub (BCM4773), bring-up
 
 Patches `0437`, `0438` (`herolte_shub.c`). **Never run on a phone.** Accelerometer, gyro, compass, barometer, light and
-proximity are all behind this chip. Samples only go to the log; iOS does not see them yet.
+proximity are all behind this chip. With shub=6, iOS gets accelerometer (auto-rotate), proximity and light through `hero_sensors.c`.
 
 Boot-arg `shub=N` (needs `heroaudio=3`, which starts it), off by default. Starts 30 s after the audio thread.
 
@@ -12,7 +12,7 @@ Boot-arg `shub=N` (needs `heroaudio=3`, which starts it), off by default. Starts
 | 3 | also asks the chip's ROM for its version |
 | 4 | also loads the firmware into the chip's RAM |
 | 5 | also asks which sensors there are |
-| 6 | also turns them on and logs samples for a minute (`shub_secs=N`) |
+| 6 | also turns them on for good (`shub_secs=N` stops after N seconds) and hands them to iOS |
 
 For 4 and up, put the firmware at `/private/var/herolte/shub/patch.bin`. Make it from Samsung's kernel source:
 `python3 gpu/shub-firmware.py bbd_patch_file_lucky.h patch.bin`. It is Broadcom's; never commit it.
@@ -21,4 +21,4 @@ Test in order 1 to 6 and send the log after each (`HEROLTE SHUB:`). The goal is 
 The boot line must stay under 608 characters: leave `herotorch=1` out while testing this.
 
 Not known: the chip's supply rail (not touched). Protocol header from danstronics/ios-s9plus-exynos (APSL).
-Next: the iOS side (HID events, as their `userland/src/inject.c`).
+Logs from iOS: `herosensors:`. Gyroscope and compass are not passed on (their units are not confirmed).
