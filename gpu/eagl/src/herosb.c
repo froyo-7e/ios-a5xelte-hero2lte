@@ -8,6 +8,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdbool.h>
+#include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -368,9 +369,45 @@ hook_torch(void *unused)
    }
 }
 
+/*
+ * The brightness slider to the kernel (hw.herolte_brightness, patch 0440, boot-arg herobright=1): nothing dims the
+ * S7's screen otherwise. iOS's own value is read a few times a second. Never run on a phone.
+ */
+static void
+brightness_tick(void *unused)
+{
+   static float (*current)(void);
+   static int sent = -1, logged, since;
+   if (!current) {
+      dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
+      current = (float (*)(void))dlsym(RTLD_DEFAULT, "BKSDisplayBrightnessGetCurrent");
+   }
+   if (!current) {
+      herodrm_log("herosb: brightness: no BKSDisplayBrightnessGetCurrent");
+      return;
+   }
+   float v = current();
+   int percent = v < 0 ? 0 : v > 1 ? 100 : (int)(v * 100 + 0.5f);
+   /* also every 2 s with the same value: the screen's registers may be set up again after a sleep */
+   if (percent != sent || ++since >= 8) {
+      int err = sysctlbyname("hw.herolte_brightness", NULL, NULL, &percent, sizeof(percent));
+      if (percent != sent && logged < 20) {
+         logged++;
+         herodrm_log("herosb: brightness %d%%: %s", percent, err ? "refused" : "set");
+      }
+      sent = percent;
+      since = 0;
+   }
+   dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4), dispatch_get_main_queue(), NULL, brightness_tick);
+}
+
 __attribute__((constructor)) static void
 herosb_start(void)
 {
+   int bright = 0;
+   size_t bright_size = sizeof(bright);
+   if (sysctlbyname("hw.herolte_brightness", &bright, &bright_size, NULL, 0) == 0 && bright >= 0)
+      dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), NULL, brightness_tick);
    int torch = 0;
    size_t size = sizeof(torch);
    if (sysctlbyname("hw.herolte_torch", &torch, &size, NULL, 0) == 0 && torch >= 0)

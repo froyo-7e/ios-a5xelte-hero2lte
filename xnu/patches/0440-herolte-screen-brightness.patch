@@ -1,0 +1,93 @@
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index e15e5c5..45100ae 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -4659,3 +4659,88 @@ herolte_gpu_probe(void)
+ 	hg_thread_go(hg_thread, (void *)(uintptr_t)enabled, "herolte-gpu");
+ }
+ #endif /* ARM64_BOARD_CONFIG_HEROLTE */
++
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++/*
++ * (0440) Screen brightness, never run on a phone. No command goes to the panel: DECON_F's window 0 is blended over the
++ * black background with a plane alpha, as Samsung's decon (universal8890, decon_8890/regs-decon.h, decon_core.c
++ * wincon()): WIN_CONTROL 0x130 + ALPHA0 [23:16] and ALPHA1 [31:24], function [11:8] = LEGACY (0xd), alpha from the
++ * plane (bits 6:4 = 0); then the window's shadow update (0x60 bit 0). An AMOLED pixel that is darker emits less.
++ * At 100 the register's own bits are put back. sysctl hw.herolte_brightness, percent, never below 15; -1 unless
++ * boot-arg herobright=1. herosb (SpringBoard) writes it from iOS's slider. A still picture changes at its next frame.
++ */
++#include <sys/sysctl.h>
++
++extern volatile uint64_t herolte_screen_off_at;
++
++static int hb_level = 100;
++
++static int
++hb_apply(int level)
++{
++	static vm_offset_t decon;
++	static uint32_t own;            /* the alpha and function bits as found */
++	static bool found;
++	const uint32_t mask = 0xffff0000u | 0x0f00u | 0x0070u | 0x0040u;
++	int err = 0;
++
++	lck_mtx_lock(hg_mtx);
++	if (herolte_screen_off_at != 0) {
++		goto out;               /* nothing of DECON is touched while the display is off */
++	}
++	if (!decon) {
++		decon = ml_io_map(HG_DECON_F_PA, 0x1000);
++	}
++	if (!decon) {
++		err = ENXIO;
++		goto out;
++	}
++	uint32_t wc = hg_rd(decon, 0x130);
++	if (!(wc & 1u)) {
++		goto out;
++	}
++	if (!found) {
++		own = wc & mask;
++		found = true;
++		printf("HEROLTE BRIGHT: window 0 %#x, background %#x, window 1..3 %#x %#x %#x\n", wc, hg_rd(decon, 0x118),
++		    hg_rd(decon, 0x150), hg_rd(decon, 0x170), hg_rd(decon, 0x190));
++	}
++	uint32_t a = (uint32_t)level * 255u / 100u;
++	uint32_t want = (wc & ~mask) | (level >= 100 ? own : (a << 24) | (a << 16) | (0xdu << 8));
++	if (want != wc) {
++		if (level < 100) {
++			hg_wr(decon, 0x118, 0);         /* black behind */
++		}
++		hg_wr(decon, 0x130, want);
++		hg_wr(decon, 0x60, hg_rd(decon, 0x60) | 1u);
++	}
++out:
++	lck_mtx_unlock(hg_mtx);
++	return err;
++}
++
++static int
++hb_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(arg1, arg2)
++	int on = 0, value = hb_level;
++	PE_parse_boot_argn("herobright", &on, sizeof(on));
++	if (on != 1) {
++		value = -1;
++	}
++	int err = sysctl_handle_int(oidp, &value, 0, req);
++	if (err || !req->newptr) {
++		return err;
++	}
++	if (on != 1) {
++		return ENOTSUP;
++	}
++	if (value < 0 || value > 100) {
++		return EINVAL;
++	}
++	hb_level = value < 15 ? 15 : value;
++	return hb_apply(hb_level);
++}
++SYSCTL_PROC(_hw, OID_AUTO, herolte_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, hb_sysctl, "I", "Screen brightness, percent");
++#endif /* ARM64_BOARD_CONFIG_HEROLTE */
