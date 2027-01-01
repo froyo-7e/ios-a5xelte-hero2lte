@@ -21,4 +21,4 @@ Test in order 1 to 6 and send the log after each (`HEROLTE SHUB:`). The goal is 
 The boot line must stay under 608 characters: leave `herotorch=1` out while testing this.
 
 Not known: the chip's supply rail (not touched). Protocol header from danstronics/ios-s9plus-exynos (APSL).
-Logs from iOS: `herosensors:`. Gyroscope and compass are not passed on (their units are not confirmed).
+Logs from iOS: `herosensors:`. The light sensor carries the properties iOS wants for auto-brightness (from danstronics/ios27-s9plus-exynos); the port has no screen dimming yet, so the panel may not change. Gyroscope and compass are not passed on (their units are not confirmed).

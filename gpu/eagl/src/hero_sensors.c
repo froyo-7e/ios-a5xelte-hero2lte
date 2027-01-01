@@ -60,7 +60,9 @@ struct service {
     CFMutableDictionaryRef properties;
     volatile bool opened;
     ServiceRef ref;
+    EventRef last;      // the light sensor's last event: CoreBrightness asks for it (copyEvent)
 };
+static pthread_mutex_t last_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static CFTypeRef copy_property(void *target, void *refcon, ServiceRef s, CFStringRef key) {
     CFTypeRef v = CFDictionaryGetValue(((struct service *)refcon)->properties, key);
@@ -75,7 +77,11 @@ static Boolean set_property(void *target, void *refcon, ServiceRef s, CFStringRe
 static void notification(void *target, void *refcon, ServiceRef s, uint32_t type, CFDictionaryRef property) {}
 
 static EventRef copy_event(void *target, void *refcon, ServiceRef s, uint32_t type, EventRef match, uint32_t options) {
-    return NULL;
+    struct service *made = refcon;
+    pthread_mutex_lock(&last_lock);
+    EventRef e = type == 12 && made->last ? (EventRef)CFRetain(made->last) : NULL;  // 12: ambient light
+    pthread_mutex_unlock(&last_lock);
+    return e;
 }
 
 static const struct callbacks service_callbacks = {
@@ -110,6 +116,19 @@ static struct service *make_service(ClientRef client, const char *product, int u
     set_number(s->properties, CFSTR("VendorID"), 0);
     set_number(s->properties, CFSTR("ProductID"), 0);
     if (top) set_number(s->properties, CFSTR("Placement"), 1);  // backboardd ignores a proximity sensor not "top"
+    if (usage == 0x04) {
+        // what CoreBrightness reads of an iPhone's light sensor before it takes one: the set and values of
+        // github.com/UniXNU/QcomQshSensors, as danstronics/ios27-s9plus-exynos uses them for auto-brightness
+        CFDictionarySetValue(s->properties, CFSTR("HIDServiceSupport"), kCFBooleanTrue);
+        set_number(s->properties, CFSTR("Placement"), 1);
+        set_number(s->properties, CFSTR("Orientation"), 1);
+        set_number(s->properties, CFSTR("SensorLocation"), 0x101);
+        set_number(s->properties, CFSTR("ALSSensorType"), 8);
+        set_number(s->properties, CFSTR("ALSFastIntegrationTime"), 100000);
+        set_number(s->properties, CFSTR("ALSSuperFastIntegrationTime"), 99000);
+        set_number(s->properties, CFSTR("ALSSlowIntegrationTime"), 250000);
+        set_number(s->properties, CFSTR("SensorPropertySupported"), 1);
+    }
     CFRelease(name);
     CFRelease(pairs);
     CFRelease(pair);
@@ -265,38 +284,48 @@ static bool resolve(void) {
 
 static void *sensors_thread(void *arg) {
     int device = (int)(intptr_t)arg;
-    sleep(8);                   // let backboardd start its event server
+    sleep(3);                   // let backboardd start its event server
     ClientRef client = NULL;
-    struct service *accel = NULL;
+    struct service *light = NULL;
     const int types[] = { 4, 3 };  // simple, rate controlled
-    for (unsigned i = 0; i < 2 && !(accel && accel->ref); i++) {
+    for (unsigned i = 0; i < 2 && !(light && light->ref); i++) {
         client = ClientCreate(NULL, types[i], NULL);
         if (!client) continue;
         ClientSchedule(client, dispatch_queue_create("hero.sensors", NULL));
-        accel = make_service(client, "hero accelerometer", 0x03, false);
+        light = make_service(client, "hero ambient light sensor", 0x04, false);
     }
-    if (!accel || !accel->ref) return NULL;
-    struct service *light = make_service(client, "hero ambient light sensor", 0x04, false);
+    if (!light || !light->ref) return NULL;
+    struct service *accel = make_service(client, "hero accelerometer", 0x03, false);
     struct service *proximity = make_service(client, "hero proximity sensor", 0x08, true);
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
     struct sample s;
     int near = -1;
-    uint32_t lux_sent = UINT32_MAX;
+    uint32_t lux = 0;
+    bool have_lux = false;
+    uint64_t lux_at = 0;
     while (read(device, &s, sizeof(s)) == (ssize_t)sizeof(s)) {
+        uint64_t now_us = s.time * tb.numer / tb.denom / 1000;
+        // the light: on a change, and once a second with the last reading (the hub only sends changes)
+        bool changed = s.type == 5 && (!have_lux || (uint32_t)(s.v[0] < 0 ? 0 : s.v[0]) != lux);
+        if (s.type == 5) lux = s.v[0] < 0 ? 0 : (uint32_t)s.v[0], have_lux = true;
+        if (have_lux && (changed || now_us - lux_at >= 1000000)) {
+            EventRef e = LightEvent(NULL, s.time, lux, 0);
+            if (e) {
+                SetFloat(e, 0xc000b, lux);
+                pthread_mutex_lock(&last_lock);
+                if (light->last) CFRelease(light->last);
+                light->last = (EventRef)CFRetain(e);
+                pthread_mutex_unlock(&last_lock);
+                send(light, e);
+            }
+            lux_at = now_us;
+        }
         if (s.type == 1) {
             double k = (s.scale > 0 ? s.scale : 8) / 32768.0;
             double x = -s.v[0] * k, y = -s.v[1] * k, z = -s.v[2] * k;  // Android's sign to iOS's
-            orientation_from(x, y, z, s.time * tb.numer / tb.denom / 1000);
+            orientation_from(x, y, z, now_us);
             send(accel, AccelerometerEvent(NULL, s.time, x, y, z, 0));
-        } else if (s.type == 5) {
-            uint32_t lux = s.v[0] < 0 ? 0 : (uint32_t)s.v[0];
-            if (lux != lux_sent) {
-                EventRef e = LightEvent(NULL, s.time, lux, 0);
-                if (e) SetFloat(e, 0xc000b, lux);
-                send(light, e);
-                lux_sent = lux;
-            }
         } else if (s.type == 6 && (s.v[0] != 0) != near) {
             near = s.v[0] != 0;
             say("herosensors: proximity %s", near ? "near" : "far");
