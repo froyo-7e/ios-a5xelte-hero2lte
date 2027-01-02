@@ -238,6 +238,7 @@ static struct device devices[] = {
 static AudioServerPlugInHostRef host;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int sink = -1;                   /* /dev/hakios-audio */
+static int headphones;                  /* the sound goes to the 3.5 mm jack */
 static Float64 ticks_per_frame;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
@@ -897,7 +898,15 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 		d->periods = 0;
 		if (d->output != 0) {
 			written = refused = 0;
-			say("hakios: audio: playing\n");
+			/* The S7's jack, by hand: with /private/var/herolte/headphones there, the kernel plays to it. */
+			headphones = access("/private/var/herolte/headphones", F_OK) == 0;
+			if (sink < 0) {
+				sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
+			}
+			if (sink >= 0) {
+				ioctl(sink, _IOW('r', 3, int), &headphones);
+			}
+			say("hakios: audio: playing (%s)\n", headphones ? "headphones" : "speaker");
 		}
 		if (d->object == OBJECT_CODEC) {
 			codec_open();
@@ -1016,7 +1025,7 @@ make_loud(int16_t *samples, size_t count)
 		loud = access("/private/var/herolte/loud", F_OK) == 0;
 		say("hakios: audio: the louder speaker is %s\n", loud ? "on (+5 dB)" : "off");
 	}
-	if (!loud) {
+	if (!loud || headphones) {
 		return;
 	}
 	for (size_t i = 0; i < count; i++) {

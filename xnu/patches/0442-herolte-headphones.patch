@@ -1,0 +1,54 @@
+herolte: sound to the 3.5 mm jack when the audio plug-in asks (untested)
+
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 45100ae..183bac9 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -3654,6 +3654,32 @@ ha_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 	return error;
+ }
+ 
++/*
++ * (0442) The 3.5 mm jack. The codec's headphone outputs (OUT1L/R) are already enabled by the setup (0x400 = 0x33),
++ * with nothing mixed into them. On: the two I2S channels go to them at -12 dB, and the amplifier (the loudspeaker)
++ * and the earpiece's mixer (OUT3L) are silenced. Off: as the setup left it. The plug-in says which; no plug detection.
++ */
++static void
++ha_headphones(bool on)
++{
++	if (!on) {
++		ha_write(0x680, 0);
++		ha_write(0x688, 0);
++		ha_write(0x6a0, 0x20);
++		ha_write(0x6a2, 0x21);
++		(void)ha_amp_write(0x38, 0x80);
++	} else {
++		(void)ha_amp_write(0x38, 0x00);
++		ha_write(0x6a0, 0);
++		ha_write(0x6a2, 0);
++		ha_write(0x681, 0x68);          /* volumes first: 0x80 is 0 dB, 2 a dB */
++		ha_write(0x689, 0x68);
++		ha_write(0x680, 0x20);          /* AIF1RX1 */
++		ha_write(0x688, 0x21);          /* AIF1RX2 */
++	}
++	printf("HEROLTE AUDIO: headphones %s\n", on ? "on" : "off");
++}
++
+ /* The plug-in's volume: iOS scales the samples itself in this route, there is nothing to set. */
+ static int
+ ha_dev_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
+@@ -3661,6 +3687,14 @@ ha_dev_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flag
+ 	if (command == _IOW('r', 2, char[200])) {       /* the plug-in's words (its standard error goes nowhere) */
+ 		data[199] = '\0';
+ 		printf("HEROLTE AUDIO: plug-in: %s", data);
++	} else if (command == _IOW('r', 3, int)) {      /* (0442) 1: headphones, 0: speaker */
++		static volatile int routed;
++		int on = *(int *)data != 0;
++
++		if (on != routed) {
++			routed = on;
++			ha_headphones(on != 0);
++		}
+ 	}
+ 	return 0;
+ }
