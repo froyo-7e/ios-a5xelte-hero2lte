@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// (0439, 0441) The S7's accelerometer, gyroscope, proximity and light sensors into iOS, from backboardd. The kernel reads the sensor
+// (0439, 0441) The S7's accelerometer, gyroscope, barometer, proximity and light sensors into iOS, from backboardd. The kernel reads the sensor
 // hub (herolte_shub.c, boot-arg shub=6) into /dev/hakios-sensors; here they become HID events of built-in services,
 // and the orientation is worked out from the accelerometer and given to CMDeviceOrientationManager.
 // Adapted from userland/src/inject.c of github.com/danstronics/ios-s9plus-exynos (MIT, Copyright (c) 2025-2026 the
@@ -54,6 +54,7 @@ static void (*SetInteger)(EventRef, uint32_t, CFIndex);
 static void (*SetFloat)(EventRef, uint32_t, double);
 static EventRef (*AccelerometerEvent)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
 static EventRef (*GyroEvent)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
+static EventRef (*PressureEvent)(CFAllocatorRef, uint64_t, double, uint32_t, uint32_t);  // optional
 static EventRef (*LightEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
 static EventRef (*ProximityEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
 
@@ -99,15 +100,16 @@ static void set_number(CFMutableDictionaryRef d, CFStringRef key, int value) {
 // A built-in service on Apple's vendor page; made again until the event server (this program) has opened it.
 static struct service *make_service(ClientRef client, const char *product, int usage, bool top) {
     struct service *s = calloc(1, sizeof(*s));
+    int page = usage == 0x31 ? 0x20 : 0xff00;  // the barometer is on the HID sensor page, the rest on Apple's
     s->properties = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     CFMutableDictionaryRef pair = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
         &kCFTypeDictionaryValueCallBacks);
-    set_number(pair, CFSTR("DeviceUsagePage"), 0xff00);
+    set_number(pair, CFSTR("DeviceUsagePage"), page);
     set_number(pair, CFSTR("DeviceUsage"), usage);
     CFArrayRef pairs = CFArrayCreate(NULL, (const void **)&pair, 1, &kCFTypeArrayCallBacks);
-    set_number(s->properties, CFSTR("PrimaryUsagePage"), 0xff00);
+    set_number(s->properties, CFSTR("PrimaryUsagePage"), page);
     set_number(s->properties, CFSTR("PrimaryUsage"), usage);
-    set_number(s->properties, CFSTR("DeviceUsagePage"), 0xff00);
+    set_number(s->properties, CFSTR("DeviceUsagePage"), page);
     set_number(s->properties, CFSTR("DeviceUsage"), usage);
     CFDictionarySetValue(s->properties, CFSTR("DeviceUsagePairs"), pairs);
     CFDictionarySetValue(s->properties, CFSTR("Built-In"), kCFBooleanTrue);
@@ -281,6 +283,10 @@ static bool resolve(void) {
         }
         memcpy(s[i].to, &p, sizeof(p));
     }
+    // without it there is no barometer, and the other sensors go on
+    void *p = dlsym(RTLD_DEFAULT, "IOHIDEventCreateAtmosphericPressureEvent");
+    if (p) memcpy(&PressureEvent, &p, sizeof(p));
+    else say("herosensors: no IOHIDEventCreateAtmosphericPressureEvent: no barometer");
     return true;
 }
 
@@ -300,6 +306,8 @@ static void *sensors_thread(void *arg) {
     struct service *accel = make_service(client, "hero accelerometer", 0x03, false);
     struct service *gyro = make_service(client, "hero gyroscope", 0x09, false);
     struct service *proximity = make_service(client, "hero proximity sensor", 0x08, true);
+    struct service *pressure = PressureEvent ? make_service(client, "hero barometer", 0x31, false) : NULL;
+    uint32_t pressures = 0;
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
     struct sample s;
@@ -334,6 +342,10 @@ static void *sensors_thread(void *arg) {
             // rest (1/16400 of a degree/s each) and not checked by a turn of any phone: turn this one 90 degrees.
             double k = 1.0 / 16400 * 3.14159265358979323846 / 180;
             send(gyro, GyroEvent(NULL, s.time, s.v[0] * k, s.v[1] * k, s.v[2] * k, 0));
+        } else if (s.type == 3 && pressure && s.v[0] > 30000 && s.v[0] < 110000) {
+            // pascals to the kPa iOS's locationd reads (github.com/Scion-Project/scion-kernel PR 801, on iOS 27)
+            if (pressures == 0) say("herosensors: pressure %d Pa", s.v[0]);
+            send(pressure, PressureEvent(NULL, s.time, s.v[0] / 1000.0, pressures++, 0));
         } else if (s.type == 6 && (s.v[0] != 0) != near) {
             near = s.v[0] != 0;
             say("herosensors: proximity %s", near ? "near" : "far");

@@ -1,0 +1,26 @@
+herolte: barometer into /dev/hakios-sensors (untested)
+
+diff --git a/bsd/dev/herolte_shub.c b/bsd/dev/herolte_shub.c
+index 6fdc86f..ab593e0 100644
+--- a/bsd/dev/herolte_shub.c
++++ b/bsd/dev/herolte_shub.c
+@@ -491,7 +491,7 @@ send_packet(uint16_t flags, const uint8_t *payload, uint16_t size, bool reliable
+ 
+ struct hero_sensor_sample {             /* struct hakios_sensor_sample */
+ 	uint64_t time, hub_ns;
+-	uint32_t type;                  /* 1 accelerometer, 2 gyroscope, 5 light, 6 proximity */
++	uint32_t type;                  /* 1 accelerometer, 2 gyroscope, 3 barometer, 5 light, 6 proximity */
+ 	int32_t scale;                  /* accelerometer: its range in g */
+ 	int32_t v[4];
+ };
+@@ -523,6 +523,10 @@ post_sample(const struct shub_sample *s)
+ 		for (int i = 0; i < 3; i++) {
+ 			o.v[i] = (int32_t)shub_le32(d + 4 * i);
+ 		}
++	} else if (s->sensor == SSP_PRESSURE && s->size >= 6) {
++		o.type = 3;             /* (0445) the barometer: pascals (hundredths of hPa), then its temperature */
++		o.v[0] = (int32_t)shub_le32(d);
++		o.v[1] = (int16_t)(d[4] | d[5] << 8);
+ 	} else if (s->sensor == SSP_LIGHT && s->size >= 4) {
+ 		o.type = 5;
+ 		o.v[0] = (int32_t)shub_le32(d);
