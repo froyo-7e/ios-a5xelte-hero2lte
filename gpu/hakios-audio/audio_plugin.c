@@ -1002,6 +1002,33 @@ actuator_write(const int16_t *samples, UInt32 frames)
 	}
 }
 
+/*
+ * The S7's speaker: the amplifier and the codec run at Samsung's own levels already, so what is left is the
+ * samples. With /private/var/herolte/loud there (opt-in: this speaker has no protection tuned for it here),
+ * they are played 5 dB up, and what would clip is bent under full scale instead.
+ */
+static void
+make_loud(int16_t *samples, size_t count)
+{
+	static int loud = -1;
+
+	if (loud < 0) {
+		loud = access("/private/var/herolte/loud", F_OK) == 0;
+		say("hakios: audio: the louder speaker is %s\n", loud ? "on (+5 dB)" : "off");
+	}
+	if (!loud) {
+		return;
+	}
+	for (size_t i = 0; i < count; i++) {
+		float x = (float)samples[i] / 32768.0f * 1.78f, a = fabsf(x);
+
+		if (a > 0.7f) {
+			a = 0.7f + 0.3f * tanhf((a - 0.7f) / 0.3f);
+		}
+		samples[i] = (int16_t)(copysignf(a, x) * 32767.0f);
+	}
+}
+
 static OSStatus
 do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObjectID object, AudioObjectID stream,
     __unused UInt32 client, UInt32 operation, UInt32 frames, __unused const AudioServerPlugInIOCycleInfo *cycle, void *buffer,
@@ -1024,6 +1051,7 @@ do_io_operation(__unused AudioServerPlugInDriverRef driver, __unused AudioObject
 		if (sink < 0) {
 			sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);     /* the S7: mediaserverd can start before the kernel has it */
 		}
+		make_loud(buffer, (size_t)frames * HAKIOS_AUDIO_CHANNELS);
 		if (sink < 0 || write(sink, buffer, (size_t)frames * HAKIOS_AUDIO_FRAME) < 0) {
 			refused += frames;
 		}
