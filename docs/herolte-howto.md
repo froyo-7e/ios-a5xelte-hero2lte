@@ -78,6 +78,11 @@ glsb3=1 herogpu_mhz=650 herocpu_mhz=2288 herosb=1 sweetsample=-"
 python3 tools/mkpayload.py kernel.development.herolte herolte.adt payload.bin --cmdline "$CMDLINE"
 ```
 
+**Optional features, all untested (patch 0443).** One boot-arg, `herox=N`, turns them on; add the numbers:
+1 torch, 2 brightness, 4 charging light, 8 fast charge, 16 power off, 32 sensors (needs `heroaudio=3` and
+`patch.bin`). All of them is `herox=63`. With `herotouch=3` (S7 edge) remove `keepsyms=1` to make room
+(602 characters). Try one or two at a time, fast charge last and watched.
+
 Keep `-noprogress`: a boot line without it panicked early (not yet understood).
 
 **S7 edge (hero2lte): add `herotouch=3`.** The default touch mode goes through the

@@ -1,0 +1,127 @@
+herolte: herox=N, one boot-arg for the optional features (untested)
+
+diff --git a/bsd/dev/herolte_battery.c b/bsd/dev/herolte_battery.c
+index 1c6050c..7622151 100644
+--- a/bsd/dev/herolte_battery.c
++++ b/bsd/dev/herolte_battery.c
+@@ -24,6 +24,7 @@
+ #include <sys/uio.h>
+ #include <sys/errno.h>
+ #include <miscfs/devfs/devfs.h>
++extern int herolte_switch(uint32_t bit);     /* (0443) herox=N, herolte_gpu.c */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /* hero2lte: PMIC standard I2C (l'APM non risponde); esportati da herolte_touch.c */
+@@ -481,7 +482,7 @@ batt_adc_enabled(void)
+ {
+ 	static int on = -1;
+ 	if (on < 0) {
+-		int v = 0;
++		int v = herolte_switch(8);
+ 		PE_parse_boot_argn("herochgafc", &v, sizeof(v));
+ 		v = v == 1;
+ 		PE_parse_boot_argn("herobattadc", &v, sizeof(v));
+@@ -575,7 +576,7 @@ afc_poll(int soc)
+ {
+ 	static int on = -1, state;              /* 0 not tried, 1 at 9 V, -1 not again until the cable is out */
+ 	if (on < 0) {
+-		on = 0;
++		on = herolte_switch(8);
+ 		PE_parse_boot_argn("herochgafc", &on, sizeof(on));
+ 	}
+ 	if (on != 1) {
+@@ -668,7 +669,7 @@ led_poll(bool external, bool charging, bool full)
+ 	static uint32_t color = 0x8000ffu;
+ 	static int64_t shown = -1;
+ 	if (on < 0) {
+-		on = 0;
++		on = herolte_switch(4);
+ 		PE_parse_boot_argn("heroled", &on, sizeof(on));
+ 		PE_parse_boot_argn("heroledrgb", &color, sizeof(color));
+ 	}
+@@ -1256,7 +1257,7 @@ static int
+ torch_sysctl SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2)
+-	int on = 0, value = torch_level;
++	int on = herolte_switch(1), value = torch_level;
+ 	PE_parse_boot_argn("herotorch", &on, sizeof(on));
+ 	if (on != 1) {
+ 		value = -1;             /* reads as -1 while off, so nothing hooks it */
+diff --git a/bsd/dev/herolte_gpu.c b/bsd/dev/herolte_gpu.c
+index 183bac9..a8a98c1 100644
+--- a/bsd/dev/herolte_gpu.c
++++ b/bsd/dev/herolte_gpu.c
+@@ -24,6 +24,7 @@
+ #include <kern/processor.h>
+ #include <mach/processor_info.h>
+ #include <mach/machine.h>
++extern int herolte_switch(uint32_t bit);     /* (0443) herox=N, herolte_gpu.c */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void herolte_gpu_probe(void);
+@@ -3654,6 +3655,20 @@ ha_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+ 	return error;
+ }
+ 
++/*
++ * (0443) The boot line holds 607 characters, too few for a word a feature: herox=N is them all as bits, 1 torch,
++ * 2 brightness, 4 charging light, 8 fast charge, 16 power off, 32 sensors (as shub=6). All off without it; a
++ * feature's own boot-arg, when given, wins (herox=63 herochgafc=0).
++ */
++int
++herolte_switch(uint32_t bit)
++{
++	uint32_t on = 0;
++
++	PE_parse_boot_argn("herox", &on, sizeof(on));
++	return (on & bit) != 0;
++}
++
+ /*
+  * (0442) The 3.5 mm jack. The codec's headphone outputs (OUT1L/R) are already enabled by the setup (0x400 = 0x33),
+  * with nothing mixed into them. On: the two I2S channels go to them at -12 dB, and the amplifier (the loudspeaker)
+@@ -4364,7 +4379,7 @@ void herolte_power_down(int restart);
+ void
+ herolte_power_down(int restart)
+ {
+-	int on = 0;
++	int on = herolte_switch(16);
+ 	vm_offset_t pmu = hp_pmu;
+ 
+ 	PE_parse_boot_argn("heropoweroff", &on, sizeof(on));
+@@ -4757,7 +4772,7 @@ static int
+ hb_sysctl SYSCTL_HANDLER_ARGS
+ {
+ #pragma unused(arg1, arg2)
+-	int on = 0, value = hb_level;
++	int on = herolte_switch(2), value = hb_level;
+ 	PE_parse_boot_argn("herobright", &on, sizeof(on));
+ 	if (on != 1) {
+ 		value = -1;
+diff --git a/bsd/dev/herolte_shub.c b/bsd/dev/herolte_shub.c
+index 32cd722..6fdc86f 100644
+--- a/bsd/dev/herolte_shub.c
++++ b/bsd/dev/herolte_shub.c
+@@ -39,6 +39,7 @@
+ #include <sys/uio.h>
+ #include <miscfs/devfs/devfs.h>
+ #include "herolte_bcm_shub.h"
++extern int herolte_switch(uint32_t bit);     /* (0443) herox=N, herolte_gpu.c */
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern void delay(int usec);
+@@ -1100,10 +1101,11 @@ shub_thread(void *arg, __unused wait_result_t wr_result)
+ void
+ herolte_shub_start(void)
+ {
+-	uint32_t steps = 0;
++	uint32_t steps = herolte_switch(32) ? 6 : 0;
+ 	thread_t thread;
+ 
+-	if (PE_parse_boot_argn("shub", &steps, sizeof(steps)) && steps > 0 &&
++	(void)PE_parse_boot_argn("shub", &steps, sizeof(steps));
++	if (steps > 0 &&
+ 	    kernel_thread_start(shub_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
+ 		/* made now, so that it is there when backboardd starts */
+ 		if (steps >= 6) {
