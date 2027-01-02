@@ -7,6 +7,7 @@
  * after 180 s.
  */
 #include <CoreFoundation/CoreFoundation.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <dirent.h>
 #include <errno.h>
 #include <pthread.h>
@@ -1144,6 +1145,139 @@ haptics_probe(__unused void *unused)
    return NULL;
 }
 
+/*
+ * The front camera (gpu/camera, kernel patch 0444; from wardevsa/ios-a5xelte's bring-up, MIT). Only with
+ * DROP_DIR cam.level: 8 makes /dev/hakios-camera (kern.notefe_cam=7), restarts mediaserverd (libheroapp loads
+ * libnotefecam with cam.media = 1) and puts the front camera in MobileGestalt's cache; 1-7 is kern.notefe_cam=N alone
+ * (the kernel's test steps, read-only first). No file: nothing touches the camera.
+ */
+#define MG_CACHE_FILE "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
+
+static int
+drop_level(const char *name)
+{
+   char path[256], text[16] = "";
+   snprintf(path, sizeof(path), DROP_DIR "%s", name);
+   int fd = open(path, O_RDONLY);
+   if (fd < 0)
+      return -1;
+   ssize_t n = read(fd, text, sizeof(text) - 1);
+   close(fd);
+   text[n > 0 ? n : 0] = 0;
+   return atoi(text);
+}
+
+static int
+kill_by_name(const char *name, int sig)
+{
+   int mib[3] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL }, killed = 0;
+   size_t size = 0;
+   sysctl(mib, 3, NULL, &size, NULL, 0);
+   struct kinfo_proc *procs = malloc(size);
+   if (procs && sysctl(mib, 3, procs, &size, NULL, 0) == 0)
+      for (size_t i = 0; i < size / sizeof(*procs); i++)
+         if (strcmp(procs[i].kp_proc.p_comm, name) == 0)
+            killed += kill(procs[i].kp_proc.p_pid, sig) == 0;
+   free(procs);
+   return killed;
+}
+
+/* MobileGestalt's CacheExtra: the key is base64(MD5("MGCopyAnswer" + name)) cut to 22 characters (as the Note FE bot) */
+static void
+mg_cache_set(const char *name, CFTypeRef value)
+{
+   char in[128];
+   unsigned char md[CC_MD5_DIGEST_LENGTH];
+   snprintf(in, sizeof(in), "MGCopyAnswer%s", name);
+   CC_MD5(in, (CC_LONG)strlen(in), md);
+   static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+   char key[25] = "";
+   for (int i = 0, o = 0; i < 16; i += 3) {
+      uint32_t v = (uint32_t)md[i] << 16 | (i + 1 < 16 ? (uint32_t)md[i + 1] << 8 : 0) | (i + 2 < 16 ? md[i + 2] : 0);
+      key[o++] = b64[(v >> 18) & 63];
+      key[o++] = b64[(v >> 12) & 63];
+      key[o++] = b64[(v >> 6) & 63];
+      key[o++] = b64[v & 63];
+   }
+   key[22] = 0;
+   FILE *f = fopen(MG_CACHE_FILE, "rb");
+   if (!f) {
+      herodrm_log("hero-run: devices: no MobileGestalt cache, %s not set", name);
+      return;
+   }
+   CFMutableDataRef data = CFDataCreateMutable(NULL, 0);
+   UInt8 chunk[16384];
+   size_t got;
+   while ((got = fread(chunk, 1, sizeof(chunk), f)) > 0)
+      CFDataAppendBytes(data, chunk, (CFIndex)got);
+   fclose(f);
+   CFPropertyListFormat format = kCFPropertyListBinaryFormat_v1_0;
+   CFMutableDictionaryRef cache = (CFMutableDictionaryRef)CFPropertyListCreateWithData(NULL, data,
+       kCFPropertyListMutableContainersAndLeaves, &format, NULL);
+   CFRelease(data);
+   if (!cache || CFGetTypeID(cache) != CFDictionaryGetTypeID()) {
+      herodrm_log("hero-run: devices: the MobileGestalt cache does not parse, %s not set", name);
+      if (cache)
+         CFRelease(cache);
+      return;
+   }
+   CFMutableDictionaryRef extra = (CFMutableDictionaryRef)CFDictionaryGetValue(cache, CFSTR("CacheExtra"));
+   if (!extra || CFGetTypeID(extra) != CFDictionaryGetTypeID()) {
+      extra = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+      CFDictionarySetValue(cache, CFSTR("CacheExtra"), extra);
+      CFRelease(extra);
+   }
+   CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
+   CFTypeRef old = CFDictionaryGetValue(extra, k);
+   if (old && CFEqual(old, value)) {
+      herodrm_log("hero-run: devices: MobileGestalt %s already set", name);
+   } else {
+      CFDictionarySetValue(extra, k, value);
+      CFDataRef out = CFPropertyListCreateData(NULL, cache, format, 0, NULL);
+      struct stat st;
+      int have = stat(MG_CACHE_FILE, &st) == 0;
+      char tmp[] = MG_CACHE_FILE ".hero";
+      FILE *w = out ? fopen(tmp, "wb") : NULL;
+      int ok = w && fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), w) == (size_t)CFDataGetLength(out);
+      if (w)
+         fclose(w);
+      if (ok && have) {
+         chown(tmp, st.st_uid, st.st_gid);
+         chmod(tmp, st.st_mode & 07777);
+      }
+      ok = ok && rename(tmp, MG_CACHE_FILE) == 0;
+      herodrm_log("hero-run: devices: MobileGestalt %s (key %s): %s", name, key, ok ? "written" : "NOT written");
+      if (out)
+         CFRelease(out);
+   }
+   CFRelease(k);
+   CFRelease(cache);
+}
+
+static void *
+camera_start(__unused void *unused)
+{
+   int cam = drop_level("cam.level");
+   if (cam <= 0)
+      return NULL;
+   sleep(20);
+   if (cam == 8) {
+      int seven = 7;
+      if (sysctlbyname("kern.notefe_cam", NULL, NULL, &seven, sizeof(seven)) != 0) {
+         herodrm_log("hero-run: camera: /dev/hakios-camera refused");
+         return NULL;
+      }
+      herodrm_log("hero-run: camera: mediaserverd restarted (%d)", kill_by_name("mediaserverd", SIGKILL));
+      sleep(8);
+      mg_cache_set("still-camera", kCFBooleanTrue);
+      mg_cache_set("front-facing-camera", kCFBooleanTrue);
+   } else {
+      herodrm_log("hero-run: camera level %d: %s", cam,
+          sysctlbyname("kern.notefe_cam", NULL, NULL, &cam, sizeof(cam)) == 0 ? "set" : "refused");
+   }
+   return NULL;
+}
+
 int
 main(int main_argc, char **main_argv)
 {
@@ -1162,6 +1296,9 @@ main(int main_argc, char **main_argv)
    migration_restore();
    disable_refused_jobs();
    census_fd = open(DROP_DIR "census.out", O_RDWR | O_CREAT | O_TRUNC, 0644);
+   pthread_t camera;
+   if (pthread_create(&camera, NULL, camera_start, NULL) == 0)
+      pthread_detach(camera);
    pid_t census = fork();
    if (census == 0) {
       extension_census();

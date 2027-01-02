@@ -59,6 +59,17 @@ def child(node, name):
     raise ValueError(f'missing donor ADT node {name}')
 
 
+def add_isp(root):
+    """The camera node /arm-io/isp, where MobileGestalt looks for cameras (from wardevsa's port; no compatible, so no
+    driver matches it). Only the front camera works."""
+    arm_io = child(root, 'arm-io')
+    if mkadt.cstr('isp') not in {c.prop('name') for c in arm_io.children}:
+        arm_io.children.append(mkadt.node('isp', [
+            ('camera-rear', mkadt.u32(0)),
+            ('camera-front', mkadt.u32(1)),
+        ]))
+
+
 def build(canvas=(FB_WIDTH, FB_HEIGHT), dram=(DRAM_BASE, DRAM_SIZE), scale=3):
     root = mkadt.build(seed=os.urandom(64), qemu=True)
     if scale == 2:
@@ -205,6 +216,7 @@ def build(canvas=(FB_WIDTH, FB_HEIGHT), dram=(DRAM_BASE, DRAM_SIZE), scale=3):
         ('height', mkadt.u32(FB_HEIGHT)),
         ('stride', mkadt.u32(FB_WIDTH * 4)),
     ]))
+    add_isp(root)
     return root
 
 

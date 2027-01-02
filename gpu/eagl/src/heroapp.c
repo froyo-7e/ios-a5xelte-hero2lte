@@ -284,6 +284,22 @@ heic_census_thread(void *unused)
 __attribute__((constructor)) static void
 install(void)
 {
+   /*
+    * The front camera's capture device (gpu/camera, libnotefecam.dylib) in mediaserverd only, with the drop zone's
+    * cam.level 8. hero-run makes /dev/hakios-camera (kern.notefe_cam=7) and restarts mediaserverd.
+    */
+   if (strcmp(getprogname(), "mediaserverd") == 0) {
+      char level = '0';
+      int lf = open("/private/var/herolte/cam.level", O_RDONLY);
+      if (lf >= 0) {
+         (void)read(lf, &level, 1);
+         close(lf);
+      }
+      if (level == '8') {
+         void *cam = dlopen("/private/var/herolte/lib/libnotefecam.dylib", RTLD_NOW);
+         herodrm_log("mediaserverd: libnotefecam %s", cam ? "loaded" : dlerror());
+      }
+   }
    if (strcmp(getprogname(), "CollectionsPoster") == 0) {
       pthread_t census;
       if (pthread_create(&census, NULL, heic_census_thread, NULL) == 0)

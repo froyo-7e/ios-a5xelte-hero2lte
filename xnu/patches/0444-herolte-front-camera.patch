@@ -1,0 +1,1470 @@
+herolte: front camera (S5K4E6), from wardevsa Note FE merge; off until kern.notefe_cam (untested here)
+
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 269e6e1..2ee47f8 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -118,6 +118,7 @@ bsd/dev/sweet_sta.c			standard
+ bsd/dev/sweet_net.c			standard
+ bsd/dev/sweet_apple80211.c		standard
+ bsd/dev/herolte_gl.c			standard
++bsd/dev/herolte_cam.c			standard
+ bsd/dev/a5xelte_keys.c			standard
+ bsd/dev/a5xelte_touch.c			standard
+ bsd/dev/sweet_sample.c			standard
+diff --git a/bsd/dev/herolte_cam.c b/bsd/dev/herolte_cam.c
+new file mode 100644
+index 0000000..edf0c31
+--- /dev/null
++++ b/bsd/dev/herolte_cam.c
+@@ -0,0 +1,1403 @@
++/*
++ * (0444) The S7's front camera (S5K4E6): from wardevsa/ios-a5xelte's Note FE merge (their 0342, the camera part, APSL as
++ * XNU). Nothing here runs until root writes sysctl kern.notefe_cam=N, which hero-run does only with cam.level in the
++ * drop zone; 7 makes /dev/hakios-camera for the capture device in mediaserverd (gpu/camera).
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <string.h>
++#include <sys/uio.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/kauth.h>
++#include <sys/sysctl.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <mach/mach_time.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++
++static uint32_t
++notefe_rd(vm_offset_t base, uint32_t off)
++{
++	return *(volatile uint32_t *)(base + off);
++}
++
++static void
++notefe_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(base + off) = v;
++}
++
++static void
++notefe_pin(vm_offset_t base, uint32_t bank, unsigned pin, int func, int pud, int level)
++{
++	if (level >= 0) {
++		uint32_t dat = notefe_rd(base, bank + 4);
++		notefe_wr(base, bank + 4, level ? (dat | (1u << pin)) : (dat & ~(1u << pin)));
++	}
++	if (pud >= 0) {
++		uint32_t v = notefe_rd(base, bank + 8);
++		notefe_wr(base, bank + 8, (v & ~(0xfu << (4 * pin))) | ((uint32_t)pud << (4 * pin)));
++	}
++	if (func >= 0) {
++		uint32_t v = notefe_rd(base, bank);
++		notefe_wr(base, bank, (v & ~(0xfu << (4 * pin))) | ((uint32_t)func << (4 * pin)));
++	}
++}
++
++static int ns_dummy;
++
++static void
++ns_sleep_ms(uint32_t ms)
++{
++	assert_wait_timeout((event_t)&ns_dummy, THREAD_UNINT, ms, NSEC_PER_MSEC);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/*
++ * Note FE (0437): camera stages 1-2 (CAMERA.md), `sysctl kern.notefe_cam=N` (root). Klog `NOTEFE CAM:`.
++ *   1  read only: the PMU's camera domains (cam0 0x4020, cam1 0x40a0, isp0 0x4140, isp1 0x4160: configuration, status),
++ *      CMU_TOP's four sensor clocks (0xb00 + 0x10 n: mux, divider, status, enable), CMU_PERIC0's gates (0x800: bit 13
++ *      HSI2C9, the bus of the S2MPB02), the pins: gpd1 (HSI2C9 on 4/5), gpc0 (front reset 4), gpc1 (front standby 1),
++ *      gpc2 (the ISP's I2C1 on 2/3), gpk0 (front MCLK 2). No camera-block register is read.
++ *   2  the S2MPB02 (0x59 on HSI2C9, 0x13680000) read: ID, CTRL, BUCK2, LDO1-18 (0x1e-0x2f; 0437-0439 read 0x1f-0x30). HSI2C9's pins to function
++ *      2 if they are not; HSI2C9's own registers set up as the battery's bus is. The PMIC itself is not written.
++ */
++static int notefe_cam_last;
++static vm_offset_t nc_i2c;
++
++static void
++nc_bank(const char *name, vm_offset_t base, uint32_t off)
++{
++	printf("NOTEFE CAM: %s con %#x dat %#x pud %#x drv %#x conpdn %#x pudpdn %#x\n", name, notefe_rd(base, off),
++	    notefe_rd(base, off + 4), notefe_rd(base, off + 8), notefe_rd(base, off + 0xc), notefe_rd(base, off + 0x10),
++	    notefe_rd(base, off + 0x14));
++}
++
++static void
++nc_bus_init(void)
++{
++	notefe_wr(nc_i2c, 0x00, 0x80000009u);
++	notefe_wr(nc_i2c, 0x00, 0x00000009u);
++	notefe_wr(nc_i2c, 0x48, 0);
++	notefe_wr(nc_i2c, 0x60, 0x78787800u);
++	notefe_wr(nc_i2c, 0x64, 0x3c007878u);
++	notefe_wr(nc_i2c, 0x68, 0x000100f0u);
++	notefe_wr(nc_i2c, 0x6c, 0x3cu);
++	notefe_wr(nc_i2c, 0x08, 0xfu);
++	notefe_wr(nc_i2c, 0x40, 0x80000000u);
++	notefe_wr(nc_i2c, 0x20, 0);
++}
++
++/* One HSI2C message by polling (the battery's fg_message, herolte_battery.c, for any slave). */
++static bool
++nc_message(uint8_t slave, bool receive, uint8_t *bytes, unsigned count, bool stop)
++{
++	uint32_t last = 0;
++	bool xfer_done = false;
++	unsigned done = 0;
++	notefe_wr(nc_i2c, 0x24, notefe_rd(nc_i2c, 0x24));
++	notefe_wr(nc_i2c, 0x04, 3u | (receive ? (1u << 4) : (1u << 16)));
++	notefe_wr(nc_i2c, 0x70, (uint32_t)slave << 10);
++	notefe_wr(nc_i2c, 0x00, 9u | (receive ? 0x40u : 0x80u));
++	notefe_wr(nc_i2c, 0x20, 0xf80u | (receive ? 0x42u : 1u));
++	notefe_wr(nc_i2c, 0x44, count | (receive ? 0x10000u : 0) | (stop ? 0x20000u : 0) | 0x80000000u);
++	for (unsigned us = 0; us < 20000; us++) {
++		uint32_t irq = notefe_rd(nc_i2c, 0x24);
++		if (irq) {
++			last |= irq;
++			notefe_wr(nc_i2c, 0x24, irq);
++		}
++		if (irq & 0xf00u) {
++			break;
++		}
++		if (irq & 0x80u) {
++			xfer_done = true;
++		}
++		if (receive) {
++			while (done < count && ((notefe_rd(nc_i2c, 0x30) >> 16) & 0x7fu)) {
++				bytes[done++] = (uint8_t)notefe_rd(nc_i2c, 0x38);
++			}
++		} else {
++			while (done < count && !(notefe_rd(nc_i2c, 0x30) & (1u << 7))) {
++				notefe_wr(nc_i2c, 0x34, bytes[done++]);
++			}
++		}
++		if (done == count && (xfer_done || (receive && stop))) {
++			notefe_wr(nc_i2c, 0x20, 0);
++			if (!stop) {
++				return true;
++			}
++			for (unsigned n = 0; n < 10000; n++) {
++				if (!(notefe_rd(nc_i2c, 0x50) & (1u << 17))) {
++					return true;
++				}
++				delay(1);
++			}
++			break;
++		}
++		delay(1);
++	}
++	static unsigned errors_logged;
++	if (errors_logged++ < 8) {
++		printf("NOTEFE CAM: i2c %#x %s %u/%u failed int %#x trans %#x fifo %#x\n", slave, receive ? "rx" : "tx", done,
++		    count, last, notefe_rd(nc_i2c, 0x50), notefe_rd(nc_i2c, 0x30));
++	}
++	notefe_wr(nc_i2c, 0x20, 0);
++	nc_bus_init();
++	return false;
++}
++
++static bool
++nc_read(uint8_t slave, uint8_t reg, uint8_t *v, unsigned n)
++{
++	for (unsigned attempt = 0; attempt < 3; attempt++) {
++		if (nc_message(slave, false, &reg, 1, false) && nc_message(slave, true, v, n, true)) {
++			return true;
++		}
++		delay(500);
++	}
++	return false;
++}
++
++static void notefe_cam_front_id(vm_offset_t pins);
++static void notefe_cam_csis_look(void);
++static void notefe_cam_frame(vm_offset_t pins);
++static void nc_dev_make(void);
++
++static void
++notefe_cam_probe(int level)
++{
++	static vm_offset_t pmu, top, peric0, pins;
++	if (!pmu) {
++		pmu = ml_io_map(0x105c0000u, 0x5000);
++		top = ml_io_map(0x10570000u, 0x1000);
++		peric0 = ml_io_map(0x13610000u, 0x3000);
++		pins = ml_io_map(0x136d0000u, 0x1000);
++		nc_i2c = ml_io_map(0x13680000u, 0x1000);
++	}
++	if (!pmu || !top || !peric0 || !pins || !nc_i2c) {
++		printf("NOTEFE CAM: map failed\n");
++		return;
++	}
++	static const struct { const char *name; uint32_t off; } pd[] = {
++		{ "cam0", 0x4020 }, { "cam1", 0x40a0 }, { "isp0", 0x4140 }, { "isp1", 0x4160 },
++	};
++	for (unsigned i = 0; i < 4; i++) {
++		printf("NOTEFE CAM: domain %s: configuration %#x status %#x\n", pd[i].name, notefe_rd(pmu, pd[i].off),
++		    notefe_rd(pmu, pd[i].off + 4));
++	}
++	for (uint32_t n = 0; n < 4; n++) {
++		uint32_t o = 0xb00 + 0x10 * n;
++		printf("NOTEFE CAM: TOP sensor clock %u: mux %#x div %#x stat %#x enable %#x\n", n, notefe_rd(top, o),
++		    notefe_rd(top, o + 4), notefe_rd(top, o + 8), notefe_rd(top, o + 0xc));
++	}
++	uint32_t g = notefe_rd(peric0, 0x800);
++	printf("NOTEFE CAM: PERIC0 gates %#x (hsi2c9 %u, hsi2c1 %u) man %#x qstate hsi2c9 %#x\n", g, (g >> 13) & 1,
++	    (g >> 10) & 1, notefe_rd(peric0, 0x1800), notefe_rd(peric0, 0x2424));
++	nc_bank("gpd1 (HSI2C9 sda/scl 4/5)", pins, 0x40);
++	nc_bank("gpc0 (front reset 4)", pins, 0x100);
++	nc_bank("gpc1 (front standby 1, rear reset 0)", pins, 0x120);
++	nc_bank("gpc2 (ISP I2C1 2/3)", pins, 0x140);
++	nc_bank("gpk0 (MCLK 0, 2)", pins, 0x180);
++	if (level < 2) {
++		return;
++	}
++	uint32_t con = notefe_rd(pins, 0x40);
++	if (((con >> 16) & 0xf) != 2 || ((con >> 20) & 0xf) != 2) {
++		notefe_pin(pins, 0x40, 4, 2, -1, -1);
++		notefe_pin(pins, 0x40, 5, 2, -1, -1);
++		printf("NOTEFE CAM: gpd1-4/5 were %#x, now function 2 (con %#x)\n", con, notefe_rd(pins, 0x40));
++	}
++	nc_bus_init();
++	uint8_t id = 0, ctrl = 0, b2[2] = { 0, 0 }, ldo[18];
++	bool ok = nc_read(0x59, 0x00, &id, 1);
++	printf("NOTEFE CAM: S2MPB02 ID %s %#x\n", ok ? "read" : "NOT read", id);
++	if (!ok) {
++		return;
++	}
++	nc_read(0x59, 0x04, &ctrl, 1);
++	nc_read(0x59, 0x0d, b2, 2);
++	printf("NOTEFE CAM: S2MPB02 CTRL %#x BUCK2 ctrl1 %#x ctrl2 %#x\n", ctrl, b2[0], b2[1]);
++	if (nc_read(0x59, 0x1e, ldo, sizeof(ldo))) {      /* 0440: L1CTRL is 0x1e (LDOn at 0x1d + n) */
++		static const uint8_t step25[18] = { 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 };
++		for (unsigned i = 0; i < 18; i++) {
++			unsigned mv = 600 + (ldo[i] & 0x7f) * (step25[i] ? 25u : 12u) + (step25[i] ? 0 : (ldo[i] & 0x7f) / 2);
++			printf("NOTEFE CAM: S2MPB02 LDO%u ctrl %#x: %s, about %u mV\n", i + 1, ldo[i], ldo[i] & 0x80 ? "ON" : "off", mv);
++		}
++	}
++	if (level == 3) {
++		notefe_cam_front_id(pins);
++	}
++	if (level == 4) {
++		notefe_cam_csis_look();
++	}
++	if (level == 5 || level == 6) {
++		notefe_cam_frame(pins);
++	}
++	if (level == 7) {
++		nc_dev_make();
++	}
++}
++
++/*
++ * Note FE (0438): camera stage 3, the front S5K4E6 powered and asked its model ID, then powered down (kern.notefe_cam=3).
++ * Samsung's order (fimc-is-module-4e6.c, SENSOR_SCENARIO_NORMAL, GPIO_SCENARIO_ON): standby low (gpc1-1), reset low
++ * (gpc0-4), VDDA_2.9V_VT (S2MPB02 LDO13 0x2a = 0x80 | 0x5c), VDDIO_1.8V_VT (LDO6 0x23 = 0x80 | 0x30), VDDD_1.2V_VT
++ * (LDO5 0x22 = 0x80 | 0x30; 0438-0439 used 0x23/0x24/0x2b, one off: LDO6, LDO7 and LDO14 OIS_VM_2.8V at 2.9 V for < 1 s), 1 ms, reset high, 40 us, MCLK (gpk0-2) to function 2. The sensor's I2C (sensor_i2c_addr
++ * 0x6a, 8-bit: 0x35) is the ISP's own (pins gpc2-2 SDA, gpc2-3 SCL, function 2), which its firmware drives: here the two
++ * pins are bit-banged instead (released = input with pull-up, low = output 0), about 100 kHz. Read: 0x0000 (model ID,
++ * 16 bits, 16-bit register addresses), 0x0002 (revision), 0x0005 (frame count). Power-down: the reverse, each LDO's
++ * voltage bits kept as found, enable bit off.
++ */
++static unsigned NC_SDA = 2, NC_SCL = 3;      /* 0439: swapped too in the scan */
++static uint32_t NC_BANK = 0x140;             /* 0443: gpd1 (0x40) for the positive control on the S2MPB02's bus */
++static vm_offset_t nc_pins;
++
++/* 0443: pinctrl@136D0000's banks have 2-bit pull fields (gpc2 reads 0x555 for six pins), not notefe_pin's 4 */
++static void
++nc_pin(vm_offset_t base, uint32_t bank, unsigned pin, int func, int pud, int level)
++{
++	if (level >= 0) {
++		uint32_t dat = notefe_rd(base, bank + 4);
++		notefe_wr(base, bank + 4, level ? (dat | (1u << pin)) : (dat & ~(1u << pin)));
++	}
++	if (pud >= 0) {
++		uint32_t v = notefe_rd(base, bank + 8);
++		notefe_wr(base, bank + 8, (v & ~(3u << (2 * pin))) | ((uint32_t)pud << (2 * pin)));
++	}
++	if (func >= 0) {
++		uint32_t v = notefe_rd(base, bank);
++		notefe_wr(base, bank, (v & ~(0xfu << (4 * pin))) | ((uint32_t)func << (4 * pin)));
++	}
++}
++
++static void
++nc_line(unsigned pin, int high)
++{
++	nc_pin(nc_pins, NC_BANK, pin, high ? 0 : 1, -1, high ? -1 : 0);        /* input (board pull-up) or output low */
++	delay(20);
++	if (high && pin == NC_SCL) {                                          /* clock stretching: wait for SCL high */
++		for (unsigned n = 0; n < 1000 && !((notefe_rd(nc_pins, NC_BANK + 4) >> NC_SCL) & 1); n++) {
++			delay(1);
++		}
++	}
++}
++
++static int
++nc_sda(void)
++{
++	return (notefe_rd(nc_pins, NC_BANK + 4) >> NC_SDA) & 1;
++}
++
++static void nc_start(void);
++static void nc_stop(void);
++static bool nc_byte_out(uint8_t b);
++static uint8_t nc_byte_in(bool ack);
++
++static void
++nc_scan(const char *what)
++{
++	char found[160];
++	int o = 0;
++	found[0] = 0;
++	for (unsigned a = 0x08; a < 0x78; a++) {
++		nc_start();
++		bool ack = nc_byte_out((uint8_t)(a << 1 | 1));
++		if (ack) {
++			(void)nc_byte_in(false);
++		}
++		nc_stop();
++		if (ack && o < (int)sizeof(found) - 8) {
++			o += snprintf(found + o, sizeof(found) - (size_t)o, " %#x", a);
++		}
++	}
++	printf("NOTEFE CAM: scan of %s (bank %#x SDA %u SCL %u): answers at:%s\n", what, NC_BANK, NC_SDA, NC_SCL,
++	    o ? found : " none");
++}
++
++static void
++nc_start(void)
++{
++	nc_line(NC_SDA, 1); nc_line(NC_SCL, 1); nc_line(NC_SDA, 0); nc_line(NC_SCL, 0);
++}
++
++static void
++nc_stop(void)
++{
++	nc_line(NC_SDA, 0); nc_line(NC_SCL, 1); nc_line(NC_SDA, 1);
++}
++
++static bool
++nc_byte_out(uint8_t b)
++{
++	for (int i = 7; i >= 0; i--) {
++		nc_line(NC_SDA, (b >> i) & 1);
++		nc_line(NC_SCL, 1);
++		nc_line(NC_SCL, 0);
++	}
++	nc_line(NC_SDA, 1);
++	nc_line(NC_SCL, 1);
++	bool ack = !nc_sda();
++	nc_line(NC_SCL, 0);
++	return ack;
++}
++
++static uint8_t
++nc_byte_in(bool ack)
++{
++	uint8_t b = 0;
++	nc_line(NC_SDA, 1);
++	for (int i = 7; i >= 0; i--) {
++		nc_line(NC_SCL, 1);
++		b = (uint8_t)(b << 1 | nc_sda());
++		nc_line(NC_SCL, 0);
++	}
++	nc_line(NC_SDA, ack ? 0 : 1);
++	nc_line(NC_SCL, 1);
++	nc_line(NC_SCL, 0);
++	nc_line(NC_SDA, 1);
++	return b;
++}
++
++/* 16-bit register address, n bytes back; false if a byte is not acknowledged */
++static bool
++nc_sensor_read(uint8_t addr7, uint16_t reg, uint8_t *v, unsigned n)
++{
++	nc_start();
++	bool ok = nc_byte_out((uint8_t)(addr7 << 1)) && nc_byte_out((uint8_t)(reg >> 8)) && nc_byte_out((uint8_t)reg);
++	if (ok) {
++		nc_start();
++		ok = nc_byte_out((uint8_t)(addr7 << 1 | 1));
++		for (unsigned i = 0; ok && i < n; i++) {
++			v[i] = nc_byte_in(i + 1 < n);
++		}
++	}
++	nc_stop();
++	return ok;
++}
++
++static bool
++nc_pmic_write(uint8_t reg, uint8_t v)
++{
++	uint8_t b[2] = { reg, v };
++	return nc_message(0x59, false, b, 2, true);
++}
++
++static void
++notefe_cam_front_id(vm_offset_t pins)
++{
++	nc_pins = pins;
++	/* 0443: positive control: the S2MPB02's own bus (gpd1-4 SDA, gpd1-5 SCL) bit-banged must show 0x59 */
++	NC_BANK = 0x40; NC_SDA = 4; NC_SCL = 5;
++	nc_pin(pins, 0x40, 4, 0, -1, -1);
++	nc_pin(pins, 0x40, 5, 0, -1, -1);
++	delay(100);
++	nc_scan("the S2MPB02's bus (control)");
++	nc_pin(pins, 0x40, 4, 2, -1, -1);
++	nc_pin(pins, 0x40, 5, 2, -1, -1);
++	nc_bus_init();
++	NC_BANK = 0x140; NC_SDA = 2; NC_SCL = 3;
++	uint8_t l5 = 0, l6 = 0, l13 = 0, l7 = 0;
++	if (!nc_read(0x59, 0x22, &l5, 1) || !nc_read(0x59, 0x23, &l6, 1) || !nc_read(0x59, 0x2a, &l13, 1)) {
++		printf("NOTEFE CAM: front: the S2MPB02 does not answer, nothing powered\n");
++		return;
++	}
++	printf("NOTEFE CAM: front: LDO5 %#x LDO6 %#x LDO13 %#x as found; gpc2 con %#x\n", l5, l6, l13, notefe_rd(pins, 0x140));
++	/* 0442: BUCK1 (VDD_1P3_EXT, 1.3 V) and the buck-boost BB (2.6-4.0 V) are "always-on, boot-on" in the DTB: Linux keeps
++	 * them on, nothing does under iOS, and the LDOs are made from them (the S9's lesson: BUCK2 there). Enable = bits 7:6
++	 * of B1CTRL1 0x0b / BB1CTRL1 0x0f (mask 0xc0); BUCK1's voltage B1CTRL2 0x0c = 400 mV + 6.25 mV n (1.3 V = 0x90);
++	 * BB's BB1CTRL2 0x10 = 2.6 V + 12.5 mV n, used as found if in 2.6-4.0 V. Put back as found at the end. */
++	uint8_t b1[2] = { 0, 0 }, bb[2] = { 0, 0 };
++	nc_read(0x59, 0x0b, b1, 2);
++	nc_read(0x59, 0x0f, bb, 2);
++	printf("NOTEFE CAM: front: BUCK1 ctrl %#x volt %#x, BB ctrl %#x volt %#x (about %u mV) as found\n", b1[0], b1[1], bb[0], bb[1],
++	    2600 + (bb[1] & 0x7f) * 25 / 2);
++	bool b1_on = false, bb_on = false;
++	if ((b1[0] & 0xc0) != 0xc0) {
++		b1_on = nc_pmic_write(0x0c, 0x90) && nc_pmic_write(0x0b, (uint8_t)(b1[0] | 0xc0));
++		delay(200);
++	}
++	if ((bb[0] & 0xc0) != 0xc0 && 2600 + (bb[1] & 0x7f) * 25 / 2 <= 4000) {
++		bb_on = nc_pmic_write(0x0f, (uint8_t)(bb[0] | 0xc0));
++		delay(200);
++	}
++	uint8_t c1[2] = { 0, 0 }, cb[2] = { 0, 0 };
++	nc_read(0x59, 0x0b, c1, 2);
++	nc_read(0x59, 0x0f, cb, 2);
++	printf("NOTEFE CAM: front: BUCK1 %s (ctrl %#x volt %#x), BB %s (ctrl %#x volt %#x)\n", b1_on ? "switched ON" : "left",
++	    c1[0], c1[1], bb_on ? "switched ON" : "left", cb[0], cb[1]);
++	nc_pin(pins, 0x120, 1, 1, 0, 0);            /* standby low */
++	nc_pin(pins, 0x100, 4, 1, 0, 0);            /* reset low */
++	nc_line(NC_SDA, 1);
++	nc_line(NC_SCL, 1);
++	bool p13 = nc_pmic_write(0x2a, 0x80 | 0x5c);
++	bool p6 = nc_pmic_write(0x23, 0x80 | 0x30);
++	bool p5 = nc_pmic_write(0x22, 0x80 | 0x30);
++	/* 0441: VDDIO_1.8V_CAM (LDO7, 0x24) too, as the companion variant's sequence (fimc-is-module-4e6-c2.c) has it after
++	 * VDDD: the camera I2C's pull-up or level-shifter rail is a guess. 1.8 V = 0x30, the DTB's min = max. */
++	nc_read(0x59, 0x24, &l7, 1);
++	bool p7 = nc_pmic_write(0x24, 0x80 | 0x30);
++	delay(1000);
++	uint8_t r5 = 0, r6 = 0, r13 = 0;
++	nc_read(0x59, 0x22, &r5, 1);
++	nc_read(0x59, 0x23, &r6, 1);
++	nc_read(0x59, 0x2a, &r13, 1);
++	printf("NOTEFE CAM: front: VDDIO_1.8V_CAM (LDO7) %s, was %#x\n", p7 ? "on" : "FAILED", l7);
++	printf("NOTEFE CAM: front: VDDA 2.9 V (LDO13) %s %#x, VDDIO 1.8 V (LDO6) %s %#x, VDDD 1.2 V (LDO5) %s %#x\n",
++	    p13 ? "on" : "FAILED", r13, p6 ? "on" : "FAILED", r6, p5 ? "on" : "FAILED", r5);
++	nc_pin(pins, 0x100, 4, 1, 0, 1);            /* reset high */
++	delay(40);
++	static vm_offset_t top;
++	if (!top) {
++		top = ml_io_map(0x10570000u, 0x1000);
++	}
++	uint32_t div = notefe_rd(top, 0xb24), mux = notefe_rd(top, 0xb20);
++	notefe_wr(top, 0xb20, mux & ~(7u << 12));       /* 0443: select 0 = OSCCLK, the only parent (read 2); bit 21 kept */
++	for (unsigned n = 0; n < 1000 && ((notefe_rd(top, 0xb28) >> 12) & 7) != 0; n++) {
++		delay(1);
++	}
++	notefe_wr(top, 0xb24, div & ~0xffu);            /* 0440: undivided: 26 MHz */
++	printf("NOTEFE CAM: front: MCLK mux %#x -> %#x (status %#x), divider %#x -> %#x\n", mux, notefe_rd(top, 0xb20),
++	    notefe_rd(top, 0xb28), div, notefe_rd(top, 0xb24));
++	nc_pin(pins, 0x180, 2, 2, -1, -1);          /* MCLK out */
++	delay(5000);
++	printf("NOTEFE CAM: front: pins: gpc0 con %#x dat %#x, gpc1 con %#x dat %#x, gpk0 con %#x, gpc2 pud %#x\n",
++	    notefe_rd(pins, 0x100), notefe_rd(pins, 0x104), notefe_rd(pins, 0x120), notefe_rd(pins, 0x124),
++	    notefe_rd(pins, 0x180), notefe_rd(pins, 0x148));
++	printf("NOTEFE CAM: front: reset high, MCLK on (gpk0 con %#x, divider %#x -> %#x); the lines idle SDA %u SCL %u\n", notefe_rd(pins, 0x180), div, notefe_rd(top, 0xb24),
++	    nc_sda(), (notefe_rd(pins, 0x144) >> NC_SCL) & 1);
++	/* 0439: each line driven low and read back (is the pin ours, is it pulled up), then every address in both orders */
++	for (unsigned pin = 2; pin <= 3; pin++) {
++		nc_line(pin, 0);
++		unsigned low = (notefe_rd(pins, 0x144) >> pin) & 1;
++		nc_line(pin, 1);
++		delay(50);
++		printf("NOTEFE CAM: front: gpc2-%u driven low reads %u, released reads %u\n", pin, low,
++		    (notefe_rd(pins, 0x144) >> pin) & 1);
++	}
++	delay(20000);
++	for (unsigned order = 0; order < 2; order++) {
++		NC_SDA = order ? 3 : 2;
++		NC_SCL = order ? 2 : 3;
++		nc_scan("the front sensor's bus");
++		static const uint8_t addrs[] = { 0x35, 0x6a, 0x10, 0x2d, 0x36 };
++		for (unsigned a = 0; a < sizeof(addrs); a++) {
++			uint8_t id[2] = { 0, 0 }, rev = 0, fc = 0;
++			if (nc_sensor_read(addrs[a], 0x0000, id, 2)) {
++				nc_sensor_read(addrs[a], 0x0002, &rev, 1);
++				nc_sensor_read(addrs[a], 0x0005, &fc, 1);
++				printf("NOTEFE CAM: front: THE SENSOR ANSWERS at %#x: model ID %#06x, revision %#x, frame count %#x\n",
++				    addrs[a], id[0] << 8 | id[1], rev, fc);
++				order = 2;
++				break;
++			}
++		}
++	}
++	NC_SDA = 2;
++	NC_SCL = 3;
++	/* down again, the reverse */
++	nc_pin(pins, 0x180, 2, 0, -1, -1);
++	notefe_wr(top, 0xb24, div);
++	notefe_wr(top, 0xb20, mux);
++	nc_pin(pins, 0x100, 4, 1, 0, 0);
++	nc_pin(pins, 0x120, 1, 1, 0, 0);
++	nc_pmic_write(0x24, l7 & 0x7f);
++	nc_pmic_write(0x22, l5 & 0x7f);
++	delay(2000);
++	nc_pmic_write(0x2a, l13 & 0x7f);
++	delay(2000);
++	nc_pmic_write(0x23, l6 & 0x7f);
++	nc_read(0x59, 0x22, &r5, 1);
++	nc_read(0x59, 0x23, &r6, 1);
++	nc_read(0x59, 0x2a, &r13, 1);
++	nc_pin(pins, 0x140, NC_SDA, 0, -1, -1);
++	nc_pin(pins, 0x140, NC_SCL, 0, -1, -1);
++	if (bb_on) {
++		nc_pmic_write(0x0f, bb[0]);
++	}
++	if (b1_on) {
++		nc_pmic_write(0x0b, b1[0]);
++		nc_pmic_write(0x0c, b1[1]);
++	}
++	printf("NOTEFE CAM: front: powered down: LDO5 %#x LDO6 %#x LDO13 %#x\n", r5, r6, r13);
++}
++
++/*
++ * Note FE (0444): camera stage 4, read only (kern.notefe_cam=4): what CSIS2 (the front's MIPI receiver, 0x14100000, in
++ * CAM1) needs and how it is found. CMU_TOP ACLK_CAM1_CSIS2_414 (mux 0x2e8, div 0x448, enable 0x8a8); CMU_CAM1
++ * (0x145d0000) the user muxes (BUS_264 0x20c, CSIS2_414 0x214, RXBYTECLKHS0_CSIS2 0x22c) and gates (BUS_264 0x814 bit 3
++ * = PCLK_CSIS2, CSIS2_414 0x820 bit 0, the PHY's byte clock 0x850), CMU_CAM1_LOCAL (0x141f0000) 0x814/0x820; the
++ * MIPI PHY control at 0x145f1050 (phy_cam1_csi, `samsung,mipi-phy-s4`) and its PMU isolation registers 0x714/0x718;
++ * the six fimc-is SysMMUs' MMU_CTRL/CFG/STATUS (0x0/0x4/0x8). CSIS2's own registers (version, control, interrupts,
++ * D-PHY, the four channels' config/resolution, frame counters, DMA0) only when its two gates read open.
++ */
++static void
++notefe_cam_csis_look(void)
++{
++	static vm_offset_t top, cam1, cam1l, phy, pmu, csis;
++	if (!top) {
++		top = ml_io_map(0x10570000u, 0x1000);
++		cam1 = ml_io_map(0x145d0000u, 0x1000);
++		cam1l = ml_io_map(0x141f0000u, 0x1000);
++		phy = ml_io_map(0x145f1000u, 0x1000);
++		pmu = ml_io_map(0x105c0000u, 0x1000);
++		csis = ml_io_map(0x14100000u, 0x2000);
++	}
++	if (!top || !cam1 || !cam1l || !phy || !pmu || !csis) {
++		printf("NOTEFE CAM: csis: map failed\n");
++		return;
++	}
++	printf("NOTEFE CAM: csis: TOP CAM1_CSIS2_414 mux %#x div %#x enable %#x\n", notefe_rd(top, 0x2e8), notefe_rd(top, 0x448),
++	    notefe_rd(top, 0x8a8));
++	uint32_t bus = notefe_rd(cam1, 0x814), acl = notefe_rd(cam1, 0x820);
++	printf("NOTEFE CAM: csis: CAM1 user muxes bus %#x csis2 %#x rxbyte0 %#x; gates bus %#x (pclk_csis2 %u) csis2 %#x (aclk %u) "
++	    "phy %#x; LOCAL %#x %#x\n", notefe_rd(cam1, 0x20c), notefe_rd(cam1, 0x214), notefe_rd(cam1, 0x22c), bus, (bus >> 3) & 1,
++	    acl, acl & 1, notefe_rd(cam1, 0x850), notefe_rd(cam1l, 0x814), notefe_rd(cam1l, 0x820));
++	printf("NOTEFE CAM: csis: PHY control %#x; PMU isolation 0x714 %#x 0x718 %#x\n", notefe_rd(phy, 0x50), notefe_rd(pmu, 0x714),
++	    notefe_rd(pmu, 0x718));
++	static const uint32_t mmus[] = { 0x140e0000u, 0x141b0000u, 0x141c0000u, 0x141d0000u, 0x141e0000u, 0x14280000u };
++	for (unsigned i = 0; i < 6; i++) {
++		vm_offset_t m = ml_io_map(mmus[i], 0x1000);
++		if (m) {
++			printf("NOTEFE CAM: csis: SysMMU %#x: MMU_CTRL %#x CFG %#x STATUS %#x VERSION %#x\n", mmus[i], notefe_rd(m, 0),
++			    notefe_rd(m, 4), notefe_rd(m, 8), notefe_rd(m, 0x34));
++		}
++	}
++	if (!((bus >> 3) & 1) || !(acl & 1)) {
++		printf("NOTEFE CAM: csis: CSIS2's gates read closed: its registers not read\n");
++		return;
++	}
++	static const uint16_t regs[] = { 0x0, 0x4, 0x8, 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24, 0x30, 0x34, 0x38, 0x3c, 0x40, 0x44,
++		0x48, 0xc0, 0x100, 0x1000, 0x1004, 0x1008, 0x1010, 0x1030, 0x1034, 0x1040 };
++	char line[400];
++	int o = 0;
++	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]) && o < (int)sizeof(line) - 24; i++) {
++		o += snprintf(line + o, sizeof(line) - (size_t)o, " %#x=%#x", regs[i], notefe_rd(csis, regs[i]));
++	}
++	printf("NOTEFE CAM: csis: CSIS2:%s\n", line);
++}
++
++/*
++ * Note FE (0445): camera stage 5, one frame of the front camera into memory (kern.notefe_cam=5), each layer reported
++ * on its own (the advisor's plan): the sensor (its mode read back, its frame counter 0x0005 after stream-on), the link
++ * (CSIS2's D-PHY status, interrupt sources, frame counter), the DMA (DMA0's byte count; three 256 KB windows of the
++ * buffer pre-filled with 0xA5 and how much of each changed), the SysMMU (its status after). Order as Samsung's
++ * csi_stream_on + csi_hw_enable (fimc-is-device-csi_v2.c, fimc-is-hw-csi-v4_0.c): SysMMU 0x141e0000 (CSIS2's, by the
++ * DTB's master list) from 0x3 (CTRL_BLOCK_DISABLE: the master stalls) to 0 (CTRL_DISABLE: bypass) for the run; the
++ * MIPI PHY's PMU isolation 0x714 bit 0 bypassed and its reset (0x145f1050 bit 1) released; CSIS SW reset, every VC's
++ * DMA off, settle 22 (Samsung's cfg for 2608x1960@30), 2 lanes, CH0 VC0 RAW10 (0x2b, double clock) 2608 x 1960, DMA0
++ * 2D, normal packing, all eight frame pointers at 0xd0800000 (the camera ION range, outside XNU at the stock RAM
++ * level; 0xd8000000 is the bootloader framebuffer), shadow update, D-PHY clock, CSI on; then the sensor streams for
++ * 1.5 s. Everything put back as found on the way out. Only 768 KB of the buffer is mapped (io_submap is 8 MB).
++ */
++/* S5K4E6 init + 2608x1960 RAW10 2-lane mode: register facts from the MediaTek (Meizu m685) s5k4e6mipiraw_Sensor.c */
++/* sensor_init() + preview_setting() (GPL; values only), cross-checked with Allwinner sunxi-vin s5k4e6yx.c */
++static const struct { uint16_t reg, val; uint8_t bits; } nc_4e6_mode[] = {
++	{ 0xfcfc, 0x4000, 16 }, { 0x6010, 0x0001, 16 }, { 0x535a, 0xf800, 16 }, { 0x5402, 0x1500, 16 },
++	{ 0x5400, 0x061d, 16 }, { 0x6102, 0xc000, 16 }, { 0x614c, 0x25aa, 16 }, { 0x614e, 0x25b8, 16 },
++	{ 0x618c, 0x08d4, 16 }, { 0x618e, 0x08d6, 16 }, { 0x6028, 0x2000, 16 }, { 0x602a, 0x11a8, 16 },
++	{ 0x6f12, 0x3af9, 16 }, { 0x6f12, 0x1410, 16 }, { 0x6f12, 0x39f9, 16 }, { 0x6f12, 0x1410, 16 },
++	{ 0x6028, 0x2000, 16 }, { 0x602a, 0x12bc, 16 }, { 0x6f12, 0x1020, 16 }, { 0x602a, 0x12c2, 16 },
++	{ 0x6f12, 0x1020, 16 }, { 0x6f12, 0x1020, 16 }, { 0x602a, 0x12ca, 16 }, { 0x6f12, 0x1020, 16 },
++	{ 0x6f12, 0x1010, 16 }, { 0x602a, 0x12fc, 16 }, { 0x6f12, 0x1020, 16 }, { 0x602a, 0x1302, 16 },
++	{ 0x6f12, 0x1020, 16 }, { 0x6f12, 0x1020, 16 }, { 0x602a, 0x130a, 16 }, { 0x6f12, 0x1020, 16 },
++	{ 0x6f12, 0x1010, 16 }, { 0x602a, 0x14b8, 16 }, { 0x6f12, 0x0101, 16 }, { 0x602a, 0x14c0, 16 },
++	{ 0x6f12, 0x0000, 16 }, { 0x6f12, 0xffda, 16 }, { 0x6f12, 0xffda, 16 }, { 0x6f12, 0x0000, 16 },
++	{ 0x6f12, 0x0000, 16 }, { 0x6f12, 0xffda, 16 }, { 0x6f12, 0xffda, 16 }, { 0x6f12, 0x0000, 16 },
++	{ 0x602a, 0x1488, 16 }, { 0x6f12, 0xff80, 16 }, { 0x6f12, 0xff80, 16 }, { 0x6f12, 0xff80, 16 },
++	{ 0x6f12, 0xff80, 16 }, { 0x602a, 0x1496, 16 }, { 0x6f12, 0xff80, 16 }, { 0x6f12, 0xff80, 16 },
++	{ 0x6f12, 0xff80, 16 }, { 0x6f12, 0xff80, 16 }, { 0x602a, 0x14a4, 16 }, { 0x6f12, 0xffc0, 16 },
++	{ 0x6f12, 0xffc0, 16 }, { 0x6f12, 0xffc0, 16 }, { 0x6f12, 0xffc0, 16 }, { 0x602a, 0x147a, 16 },
++	{ 0x6f12, 0x0000, 16 }, { 0x6f12, 0x0002, 16 }, { 0x6f12, 0xfffc, 16 }, { 0x602a, 0x0512, 16 },
++	{ 0x6f12, 0x0111, 16 }, { 0x602a, 0x14ac, 16 }, { 0x6f12, 0x0000, 16 }, { 0x602a, 0x0524, 16 },
++	{ 0x6f12, 0x0007, 16 }, { 0x3284, 0x3800, 16 }, { 0x327a, 0x0001, 16 }, { 0x3282, 0x000a, 16 },
++	{ 0x3296, 0x0418, 16 }, { 0x32e0, 0x0000, 16 }, { 0x3286, 0x9000, 16 }, { 0x3298, 0x4007, 16 },
++	{ 0x327c, 0x0400, 16 }, { 0x328a, 0x0800, 16 }, { 0x3284, 0x3700, 16 }, { 0x32a0, 0x0320, 16 },
++	{ 0x32a2, 0x1000, 16 }, { 0x32a4, 0x0c00, 16 }, { 0x3204, 0x000c, 16 }, { 0x3206, 0x000b, 16 },
++	{ 0x3208, 0x0009, 16 }, { 0x3210, 0x0007, 16 }, { 0x3212, 0x0007, 16 }, { 0x0200, 0x0408, 16 },
++	{ 0x3218, 0x031c, 16 }, { 0x321a, 0x3224, 16 }, { 0x321c, 0x0700, 16 }, { 0x321e, 0x0800, 16 },
++	{ 0x3220, 0x1300, 16 }, { 0x3226, 0x525c, 16 }, { 0x3228, 0x0304, 16 }, { 0x5330, 0xd403, 16 },
++	{ 0x5428, 0x1800, 16 }, { 0x0304, 0x0006, 16 }, { 0x0306, 0x00b4, 16 }, { 0x5362, 0x0a00, 16 },
++	{ 0x5364, 0x4298, 16 }, { 0x534e, 0x4910, 16 }, { 0x0340, 0x07f8, 16 }, { 0x0342, 0x0b68, 16 },
++	{ 0x0202, 0x03fc, 16 }, { 0x0344, 0x0000, 16 }, { 0x0346, 0x0000, 16 }, { 0x0348, 0x0a2f, 16 },
++	{ 0x034a, 0x07a7, 16 }, { 0x034c, 0x0a30, 16 }, { 0x034e, 0x07a8, 16 }, { 0x3500, 0x0022, 16 },
++	{ 0x3088, 0x0000, 16 }, { 0x0216, 0x0000, 16 }, { 0x5332, 0x04e0, 16 }, { 0x5080, 0x0100, 16 },
++	{ 0x32aa, 0x0000, 16 }, { 0x6028, 0x2000, 16 }, { 0x602a, 0x0668, 16 }, { 0x6f12, 0x4010, 16 },
++	{ 0x0101, 0x0003, 8 },
++};
++/* 121 writes */
++
++#define NC_BUF          0xd0800000u
++#define NC_FULL_W       2608u
++#define NC_FULL_H       1960u
++#define NC_MAP_LEN      0xa00000u       /* 0457: the mapping covers a full frame and the stream's ring of 4 x 0x280000 */
++/* 0455: the frame's size by mode (0 full 2608x1960, 1 2x2 binned 1304x980, 2 centred 1280x720 crop), and the options
++ * that were boot-args (the line is nearly full): sysctl kern.notefe_cam_{tp,skip,pll,settle,mode} (root), set by the bot
++ * from the drop zone's cam.opts; a boot-arg of the same name (notefe_cam_tp ...) still wins. */
++extern vm_offset_t notefe_physmap(uint64_t pa, uint64_t len);
++extern vm_offset_t notefe_physmap_cached(uint64_t pa, uint64_t len);       /* 0467 */
++extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
++static vm_offset_t nc_frame_c;          /* 0467: the ring, cacheable, for /dev/hakios-camera's reads */
++static uint32_t nc_w = NC_FULL_W, nc_h = NC_FULL_H;
++static uint32_t nc_o_tp, nc_o_skip, nc_o_pll = 166, nc_o_settle = 22, nc_o_mode;
++SYSCTL_UINT(_kern, OID_AUTO, notefe_cam_tp, CTLFLAG_RW | CTLFLAG_LOCKED, &nc_o_tp, 0, "Note FE camera: test pattern (0 off)");
++SYSCTL_UINT(_kern, OID_AUTO, notefe_cam_skip, CTLFLAG_RW | CTLFLAG_LOCKED, &nc_o_skip, 0, "Note FE camera: 1 no AE, 2 no picture");
++SYSCTL_UINT(_kern, OID_AUTO, notefe_cam_pll, CTLFLAG_RW | CTLFLAG_LOCKED, &nc_o_pll, 0, "Note FE camera: sensor PLL multiplier");
++SYSCTL_UINT(_kern, OID_AUTO, notefe_cam_settle, CTLFLAG_RW | CTLFLAG_LOCKED, &nc_o_settle, 0, "Note FE camera: CSIS settle");
++SYSCTL_UINT(_kern, OID_AUTO, notefe_cam_mode, CTLFLAG_RW | CTLFLAG_LOCKED, &nc_o_mode, 0, "Note FE camera: 0 full, 1 binned, 2 720p crop");
++
++static bool
++nc_sensor_write(uint8_t a7, uint16_t reg, uint16_t val, int bits)
++{
++	nc_start();
++	bool ok = nc_byte_out((uint8_t)(a7 << 1)) && nc_byte_out((uint8_t)(reg >> 8)) && nc_byte_out((uint8_t)reg);
++	if (ok && bits == 16) {
++		ok = nc_byte_out((uint8_t)(val >> 8));
++	}
++	if (ok) {
++		ok = nc_byte_out((uint8_t)val);
++	}
++	nc_stop();
++	return ok;
++}
++
++static uint16_t
++nc_sensor_rd16(uint16_t reg)
++{
++	uint8_t b[2] = { 0xff, 0xff };
++	nc_sensor_read(0x35, reg, b, 2);
++	return (uint16_t)(b[0] << 8 | b[1]);
++}
++
++static void
++nc_csis_report(vm_offset_t csis, vm_offset_t mmu, const char *when)
++{
++	uint8_t fc = 0xee;
++	nc_sensor_read(0x35, 0x0005, &fc, 1);
++	uint32_t s0 = notefe_rd(csis, 0x14), s1 = notefe_rd(csis, 0x1c);
++	printf("NOTEFE CAM: frame %s: ch0 start %u end %u; errors: SOT_HS %u lost FS %u lost FE %u overflow %u wrong cfg %u "
++	    "ECC %u CRC %u ID %u; DMA start %u end %u error %u\n", when, (s0 >> 24) & 1, (s0 >> 20) & 1, (s0 >> 16) & 1,
++	    (s0 >> 12) & 1, (s0 >> 8) & 1, (s0 >> 4) & 1, (s0 >> 3) & 1, (s0 >> 2) & 1, (s0 >> 1) & 1, s0 & 1, (s1 >> 4) & 1,
++	    (s1 >> 8) & 1, (s1 >> 12) & 1);
++	printf("NOTEFE CAM: frame %s: sensor frame count %#x; CSIS2 DPHY_STATUS %#x INT_SRC0 %#x INT_SRC1 %#x FRM_CNT_CH0 %u "
++	    "DMA0 ctrl %#x act %#x bytes %u; SysMMU status %#x\n", when, fc, notefe_rd(csis, 0x20), notefe_rd(csis, 0x14),
++	    notefe_rd(csis, 0x1c), notefe_rd(csis, 0x100), notefe_rd(csis, 0x1000), notefe_rd(csis, 0x1030),
++	    notefe_rd(csis, 0x1040), notefe_rd(mmu, 8));
++}
++
++/* 0447: CSIS2 reset and set up for the 4E6's mode at a given settle (Samsung's csi_stream_on order), then enabled */
++static void
++nc_csis_setup(vm_offset_t csis, uint32_t settle)
++{
++	notefe_wr(csis, 0x4, notefe_rd(csis, 0x4) & ~1u);
++	notefe_wr(csis, 0x24, notefe_rd(csis, 0x24) & ~1u);
++	notefe_wr(csis, 0x4, notefe_rd(csis, 0x4) | 2u);
++	for (unsigned n = 0; n < 100 && (notefe_rd(csis, 0x4) & 2u); n++) {
++		delay(10);
++	}
++	for (unsigned vc = 0; vc < 4; vc++) {
++		notefe_wr(csis, 0x1000 + vc * 0x100, (notefe_rd(csis, 0x1000 + vc * 0x100) | 1u) & ~2u);
++	}
++	notefe_wr(csis, 0x24, (notefe_rd(csis, 0x24) & ~(0xffu << 24) & ~(0xfu << 1)) | ((settle & 0xff) << 24) | (3u << 1));
++	notefe_wr(csis, 0x4, (notefe_rd(csis, 0x4) & ~(3u << 8) & ~(1u << 12) & ~(3u << 10)) | (1u << 8));
++	notefe_wr(csis, 0x40, (notefe_rd(csis, 0x40) & ~0x1fffu) | (0x2bu << 2) | (1u << 12));
++	notefe_wr(csis, 0x44, (nc_h << 16) | nc_w);
++	notefe_wr(csis, 0x1004, notefe_rd(csis, 0x1004) & ~(3u << 14));
++	for (uint32_t a = 0x1010; a <= 0x102c; a += 4) {
++		notefe_wr(csis, a, NC_BUF);
++	}
++	notefe_wr(csis, 0x1000, (notefe_rd(csis, 0x1000) & ~1u) | 2u);
++	notefe_wr(csis, 0x14, notefe_rd(csis, 0x14));
++	notefe_wr(csis, 0x1c, notefe_rd(csis, 0x1c));
++	notefe_wr(csis, 0x4, notefe_rd(csis, 0x4) | (0xfu << 16));
++	notefe_wr(csis, 0x24, notefe_rd(csis, 0x24) | 1u);
++	notefe_wr(csis, 0x4, notefe_rd(csis, 0x4) | 1u);
++}
++
++/*
++ * Note FE (0450, 0455): the last frame, binned for the Mac: every other 2x2 Bayer cell, so (w/2) x (h/2) with the Bayer
++ * pattern kept, 8 bits (value >> 2), after an 8-byte header (width, height). Read through the frame's one permanent
++ * mapping (notefe_physmap). sysctl kern.notefe_cam_pic (root) hands it out; the bot writes it to the drop zone.
++ */
++static uint8_t *nc_pic;
++static uint32_t nc_pic_len;
++static vm_offset_t nc_frame;            /* NC_BUF, a whole full-size frame, mapped once */
++
++static void
++nc_make_picture(void)
++{
++	uint32_t pw = nc_w / 2, ph = nc_h / 2;
++	if (!nc_pic) {
++		nc_pic = kalloc_data(8 + (NC_FULL_W / 2) * (NC_FULL_H / 2), Z_WAITOK);
++	}
++	if (!nc_pic || !nc_frame) {
++		printf("NOTEFE CAM: picture: no buffer\n");
++		return;
++	}
++	((uint32_t *)nc_pic)[0] = pw;
++	((uint32_t *)nc_pic)[1] = ph;
++	const uint32_t row = nc_w * 2;
++	for (uint32_t y = 0; y < nc_h; y++) {
++		if ((y & 3) >= 2) {
++			continue;                       /* rows 0,1 of every 4: one 2x2 cell row in two */
++		}
++		volatile uint16_t *src = (volatile uint16_t *)(nc_frame + y * row);
++		uint8_t *dst = nc_pic + 8 + ((y >> 2) * 2 + (y & 1)) * pw;
++		for (uint32_t x = 0; x + 1 < nc_w; x += 4) {
++			dst[x / 2] = (uint8_t)((src[x] & 0x3ff) >> 2);
++			dst[x / 2 + 1] = (uint8_t)((src[x + 1] & 0x3ff) >> 2);
++		}
++	}
++	nc_pic_len = 8 + pw * ph;
++	printf("NOTEFE CAM: picture: %u x %u Bayer, 8 bits: ready (kern.notefe_cam_pic)\n", pw, ph);
++}
++
++static int
++notefe_cam_pic_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	if (!nc_pic || !nc_pic_len) {
++		return ENOENT;
++	}
++	return SYSCTL_OUT(req, nc_pic, nc_pic_len);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, notefe_cam_pic, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, notefe_cam_pic_sysctl, "S", "Note FE: the front camera's last frame, binned Bayer 8-bit, 8-byte header");
++
++static void
++notefe_cam_frame(vm_offset_t pins)
++{
++	static vm_offset_t top, csis, phy, pmu, mmu, cam1;
++	if (!top) {
++		top = ml_io_map(0x10570000u, 0x1000);
++		csis = ml_io_map(0x14100000u, 0x2000);
++		phy = ml_io_map(0x145f1000u, 0x1000);
++		pmu = ml_io_map(0x105c0000u, 0x1000);
++		mmu = ml_io_map(0x141e0000u, 0x1000);
++		cam1 = ml_io_map(0x145d0000u, 0x1000);
++		nc_frame = notefe_physmap(NC_BUF, NC_MAP_LEN);
++	}
++	if (!top || !csis || !phy || !pmu || !mmu || !cam1 || !nc_frame) {
++		printf("NOTEFE CAM: frame: map failed\n");
++		return;
++	}
++	nc_pins = pins;
++	NC_BANK = 0x140; NC_SDA = 2; NC_SCL = 3;
++	uint32_t mode = nc_o_mode;
++	PE_parse_boot_argn("notefe_cam_mode", &mode, sizeof(mode));
++	nc_w = mode == 1 ? 1304 : mode == 2 ? 1280 : NC_FULL_W;
++	nc_h = mode == 1 ? 980 : mode == 2 ? 720 : NC_FULL_H;
++	const uint32_t fbytes = nc_w * nc_h * 2;
++	for (uint32_t o = 0; o < NC_FULL_W * NC_FULL_H * 2; o += 4) {
++		*(volatile uint32_t *)(nc_frame + o) = 0xa5a5a5a5u;
++	}
++	/* power, as stage 3 */
++	uint8_t l5 = 0, l6 = 0, l7 = 0, l13 = 0;
++	if (!nc_read(0x59, 0x22, &l5, 1) || !nc_read(0x59, 0x23, &l6, 1) || !nc_read(0x59, 0x24, &l7, 1) ||
++	    !nc_read(0x59, 0x2a, &l13, 1)) {
++		printf("NOTEFE CAM: frame: the S2MPB02 does not answer\n");
++		return;
++	}
++	nc_pin(pins, 0x120, 1, 1, -1, 0);
++	nc_pin(pins, 0x100, 4, 1, -1, 0);
++	nc_line(NC_SDA, 1);
++	nc_line(NC_SCL, 1);
++	nc_pmic_write(0x2a, 0x80 | 0x5c);
++	nc_pmic_write(0x23, 0x80 | 0x30);
++	nc_pmic_write(0x22, 0x80 | 0x30);
++	nc_pmic_write(0x24, 0x80 | 0x30);
++	delay(1000);
++	nc_pin(pins, 0x100, 4, 1, -1, 1);
++	delay(40);
++	uint32_t div = notefe_rd(top, 0xb24), mux = notefe_rd(top, 0xb20);
++	notefe_wr(top, 0xb20, mux & ~(7u << 12));
++	delay(100);
++	notefe_wr(top, 0xb24, div & ~0xffu);
++	nc_pin(pins, 0x180, 2, 2, -1, -1);
++	delay(10000);
++	uint16_t id = nc_sensor_rd16(0x0000);
++	uint32_t mmu_ctrl = notefe_rd(mmu, 0), iso = notefe_rd(pmu, 0x714), phyc = notefe_rd(phy, 0x50);
++	unsigned bad = 0;
++	if (id != 0x4e60) {
++		printf("NOTEFE CAM: frame: model ID %#x, not the 4E6: stopped\n", id);
++		goto power_down;
++	}
++	/* the sensor's mode */
++	nc_sensor_write(0x35, 0x0100, 0, 8);
++	/* 0446: the table's PLL (0x0306 = 180, /6 at 0x0304) assumes a 24 MHz MCLK; ours is 26 MHz (OSCCLK only): 166 keeps
++	 * the lane rate (26 / 6 x 166 = 719 MHz, 24 / 6 x 180 = 720). cam-5 at 180: ECC, ID, lost FS/FE errors. */
++	uint32_t pll = nc_o_pll, settle = nc_o_settle;
++	PE_parse_boot_argn("notefe_cam_pll", &pll, sizeof(pll));
++	PE_parse_boot_argn("notefe_cam_settle", &settle, sizeof(settle));
++	for (unsigned i = 0; i < sizeof(nc_4e6_mode) / sizeof(nc_4e6_mode[0]); i++) {
++		uint16_t v = nc_4e6_mode[i].reg == 0x0306 ? (uint16_t)pll : nc_4e6_mode[i].val;
++		bad += !nc_sensor_write(0x35, nc_4e6_mode[i].reg, v, nc_4e6_mode[i].bits);
++	}
++	if (mode == 1) {        /* SMIA 2x2 binning (0x0900 enable, 0x0901 type 0x22), output 1304 x 980 */
++		bad += !nc_sensor_write(0x35, 0x0900, 0x01, 8);
++		bad += !nc_sensor_write(0x35, 0x0901, 0x22, 8);
++		bad += !nc_sensor_write(0x35, 0x034c, 1304, 16);
++		bad += !nc_sensor_write(0x35, 0x034e, 980, 16);
++	} else if (mode == 2) { /* SMIA crop: x 664-1943, y 620-1339, output 1280 x 720 */
++		bad += !nc_sensor_write(0x35, 0x0344, 664, 16);
++		bad += !nc_sensor_write(0x35, 0x0346, 620, 16);
++		bad += !nc_sensor_write(0x35, 0x0348, 1943, 16);
++		bad += !nc_sensor_write(0x35, 0x034a, 1339, 16);
++		bad += !nc_sensor_write(0x35, 0x034c, 1280, 16);
++		bad += !nc_sensor_write(0x35, 0x034e, 720, 16);
++	}
++	printf("NOTEFE CAM: frame: mode %u (%u x %u, %u bytes a frame)\n", mode, nc_w, nc_h, fbytes);
++	printf("NOTEFE CAM: frame: settle %u; sensor mode written (%u writes, %u not acknowledged); read back: output %u x %u, "
++	    "line %u, frame %u lines, PLL %u/%u\n", settle, (unsigned)(sizeof(nc_4e6_mode) / sizeof(nc_4e6_mode[0])), bad, nc_sensor_rd16(0x034c),
++	    nc_sensor_rd16(0x034e), nc_sensor_rd16(0x0342), nc_sensor_rd16(0x0340), nc_sensor_rd16(0x0306), nc_sensor_rd16(0x0304));
++	/* the receiver */
++	notefe_wr(mmu, 0, 0);
++	notefe_wr(pmu, 0x714, iso | 1);
++	notefe_wr(phy, 0x50, phyc & ~2u);
++	notefe_wr(phy, 0x50, phyc | 2u);
++	/* 0449 (the advisor, from cam-4's rxbyte0 0x200000): CSIS2's four lane byte clocks were muxed to OSCCLK (select 0);
++	 * select 1 is the PHY's RXBYTECLKHSn (Linux's cam1_phyN_csis2), gates 0x850-0x85c bit 0 */
++	uint32_t rx_mux[4], rx_gate[4];
++	for (unsigned n = 0; n < 4; n++) {
++		rx_mux[n] = notefe_rd(cam1, 0x22c + 4 * n);
++		rx_gate[n] = notefe_rd(cam1, 0x850 + 4 * n);
++		notefe_wr(cam1, 0x22c + 4 * n, rx_mux[n] | (1u << 12));
++		notefe_wr(cam1, 0x850 + 4 * n, rx_gate[n] | 1u);
++	}
++	printf("NOTEFE CAM: frame: lane byte clocks: mux %#x %#x %#x %#x -> %#x %#x %#x %#x (status %#x), gates %#x %#x %#x %#x\n",
++	    rx_mux[0], rx_mux[1], rx_mux[2], rx_mux[3], notefe_rd(cam1, 0x22c), notefe_rd(cam1, 0x230), notefe_rd(cam1, 0x234),
++	    notefe_rd(cam1, 0x238), notefe_rd(cam1, 0x62c), notefe_rd(cam1, 0x850), notefe_rd(cam1, 0x854), notefe_rd(cam1, 0x858),
++	    notefe_rd(cam1, 0x85c));
++	nc_csis_setup(csis, settle);
++	printf("NOTEFE CAM: frame: CSIS2 set: CMN %#x DPHY_CMN %#x CH0 %#x/%#x DMA0 ctrl %#x fmt %#x addr %#x; PHY %#x iso %#x; "
++	    "SysMMU ctrl %#x (was %#x)\n", notefe_rd(csis, 0x4), notefe_rd(csis, 0x24), notefe_rd(csis, 0x40), notefe_rd(csis, 0x44),
++	    notefe_rd(csis, 0x1000), notefe_rd(csis, 0x1004), notefe_rd(csis, 0x1010), notefe_rd(phy, 0x50),
++	    notefe_rd(pmu, 0x714), notefe_rd(mmu, 0), mmu_ctrl);
++	/* 0454: notefe_cam_tp=N: the sensor's test pattern (SMIA 0x0600: 1 solid colour, 2 colour bars, 3 fade, 4 PN9),
++	 * a check of layout, row order and Bayer order with no light needed; AE is skipped then */
++	uint32_t tp = nc_o_tp;
++	PE_parse_boot_argn("notefe_cam_tp", &tp, sizeof(tp));
++	if (tp) {
++		nc_sensor_write(0x35, 0x0600, (uint16_t)tp, 16);
++		printf("NOTEFE CAM: frame: test pattern %u (0x0600 reads %#x)\n", tp, nc_sensor_rd16(0x0600));
++	}
++	/* stream */
++	nc_sensor_write(0x35, 0x0100, 1, 8);
++	if (notefe_cam_last == 6) {
++		/* 0447: settle sweep, the sensor streaming throughout: 300 ms a value (about 9 of its frames) */
++		static const uint8_t settles[] = { 4, 8, 12, 16, 20, 22, 24, 28, 32, 40 };
++		uint32_t best = settle, best_err = 0xffffffffu;
++		for (unsigned i = 0; i < sizeof(settles); i++) {
++			/* 0448: the sensor off around each setup, so the lanes go LP -> HS again (cam-6: a reset mid-stream left
++			 * the receiver with nothing) */
++			nc_sensor_write(0x35, 0x0100, 0, 8);
++			delay(60000);
++			nc_csis_setup(csis, settles[i]);
++			nc_sensor_write(0x35, 0x0100, 1, 8);
++			delay(300000);
++			uint32_t s0 = notefe_rd(csis, 0x14), s1 = notefe_rd(csis, 0x1c), fr = notefe_rd(csis, 0x100);
++			uint32_t errs = ((s0 >> 12) & 1) + ((s0 >> 8) & 1) + ((s0 >> 2) & 1) + ((s0 >> 1) & 1) + (s0 & 1) + ((s0 >> 16) & 1);
++			printf("NOTEFE CAM: sweep settle %u: frames %u, INT_SRC0 %#x (errors %u), INT_SRC1 %#x, DMA bytes %u, DPHY %#x\n",
++			    settles[i], fr, s0, errs, s1, notefe_rd(csis, 0x1040), notefe_rd(csis, 0x20));
++			if (errs < best_err || (errs == best_err && fr >= 5 && fr <= 15)) {
++				best_err = errs;
++				best = settles[i];
++			}
++		}
++		printf("NOTEFE CAM: sweep: best settle %u (%u error kinds)\n", best, best_err);
++		settle = best;
++		nc_sensor_write(0x35, 0x0100, 0, 8);
++		delay(60000);
++		for (uint32_t o = 0; o < fbytes; o += 4) {
++			*(volatile uint32_t *)(nc_frame + o) = 0xa5a5a5a5u;
++		}
++		nc_csis_setup(csis, settle);
++		nc_sensor_write(0x35, 0x0100, 1, 8);
++	}
++	delay(100000);
++	nc_csis_report(csis, mmu, "after 100 ms");
++	delay(400000);
++	nc_csis_report(csis, mmu, "after 500 ms");
++	delay(1000000);
++	nc_csis_report(csis, mmu, "after 1.5 s");
++	/* 0450: a crude auto-exposure on the +6 MB window (the frame's middle rows; the DMA rewrites the same buffer every
++	 * frame): the mean above black (64) aimed at 18 % of 959; exposure 0x0202 (lines, up to frame - 4 = 2036) first,
++	 * then analogue gain 0x0204 (0x20 = 1x .. 0x200 = 16x), under the grouped hold 0x0104. Six steps, 200 ms each. */
++	uint32_t exp_l = 0x3fc, gain = 0x20, skip = nc_o_skip;
++	PE_parse_boot_argn("notefe_cam_skip", &skip, sizeof(skip));        /* 0452: 1 no AE, 2 no picture (bisecting) */
++	if (tp) {
++		skip |= 1;
++	}
++	printf("NOTEFE CAM: frame: AE %s, picture %s\n", skip & 1 ? "skipped" : "on", skip & 2 ? "skipped" : "on");
++	for (unsigned step = 0; step < ((skip & 1) ? 0u : 6u); step++) {
++		uint64_t sum = 0;
++		volatile uint16_t *px = (volatile uint16_t *)(nc_frame + (nc_h / 2) * nc_w * 2);
++		for (uint32_t i = 0; i < 0x20000; i += 8) {
++			sum += px[i] & 0x3ff;
++		}
++		uint32_t mean = (uint32_t)(sum / (0x20000 / 8)), above = mean > 64 ? mean - 64 : 0;
++		uint32_t want = 172;
++		printf("NOTEFE CAM: ae step %u: mean %u (above black %u), exposure %u lines, gain %#x\n", step, mean, above, exp_l, gain);
++		if (above > want * 8 / 10 && above < want * 12 / 10) {
++			break;
++		}
++		uint32_t f = above ? (want * 256) / above : 256 * 16;       /* x256 */
++		uint64_t total = (uint64_t)exp_l * gain * f / 256;
++		exp_l = (uint32_t)MIN(MAX(total / gain, 4), 2036);
++		gain = (uint32_t)MIN(MAX(total / exp_l, 0x20), 0x200);
++		nc_sensor_write(0x35, 0x0104, 1, 8);
++		nc_sensor_write(0x35, 0x0202, (uint16_t)exp_l, 16);
++		nc_sensor_write(0x35, 0x0204, (uint16_t)gain, 16);
++		nc_sensor_write(0x35, 0x0104, 0, 8);
++		delay(200000);
++	}
++	nc_sensor_write(0x35, 0x0100, 0, 8);
++	delay(50000);
++	if (!(skip & 2)) {
++		nc_make_picture();
++	}
++	if (tp) {
++		nc_sensor_write(0x35, 0x0600, 0, 16);
++	}
++	/* receiver down, as found */
++	notefe_wr(csis, 0x1000, notefe_rd(csis, 0x1000) | 1u);
++	notefe_wr(csis, 0x4, notefe_rd(csis, 0x4) & ~1u);
++	notefe_wr(csis, 0x24, notefe_rd(csis, 0x24) & ~1u);
++	notefe_wr(csis, 0x4, notefe_rd(csis, 0x4) | 2u);
++	delay(100);
++	for (unsigned n = 0; n < 4; n++) {
++		notefe_wr(cam1, 0x22c + 4 * n, rx_mux[n]);
++		notefe_wr(cam1, 0x850 + 4 * n, rx_gate[n]);
++	}
++	notefe_wr(phy, 0x50, phyc & ~2u);
++	notefe_wr(phy, 0x50, phyc);
++	notefe_wr(pmu, 0x714, iso);
++	notefe_wr(mmu, 0, mmu_ctrl);
++	{
++		uint32_t changed = 0, last = 0;
++		for (uint32_t o = 0; o < NC_FULL_W * NC_FULL_H * 2; o += 4) {
++			if (*(volatile uint32_t *)(nc_frame + o) != 0xa5a5a5a5u) {
++				changed++;
++				last = o;
++			}
++		}
++		volatile uint32_t *w = (volatile uint32_t *)nc_frame;
++		printf("NOTEFE CAM: frame: buffer: %u words changed (a frame is %u), the last at +%#x (a frame ends at +%#x); "
++		    "first %08x %08x %08x %08x\n", changed, fbytes / 4, last, fbytes - 4, w[0], w[1], w[2], w[3]);
++	}
++power_down:
++	nc_pin(pins, 0x180, 2, 0, -1, -1);
++	notefe_wr(top, 0xb24, div);
++	notefe_wr(top, 0xb20, mux);
++	nc_pin(pins, 0x100, 4, 1, -1, 0);
++	nc_pin(pins, 0x120, 1, 1, -1, 0);
++	nc_pmic_write(0x24, l7 & 0x7f);
++	nc_pmic_write(0x22, l5 & 0x7f);
++	delay(2000);
++	nc_pmic_write(0x2a, l13 & 0x7f);
++	delay(2000);
++	nc_pmic_write(0x23, l6 & 0x7f);
++	nc_pin(pins, 0x140, NC_SDA, 0, -1, -1);
++	nc_pin(pins, 0x140, NC_SCL, 0, -1, -1);
++	printf("NOTEFE CAM: frame: powered down, receiver and SysMMU as found (ctrl %#x)\n", notefe_rd(mmu, 0));
++}
++
++/*
++ * Note FE (0456): /dev/hakios-camera, the S9 ports' protocol (danstronics/ios-s9plus-exynos bsd/sys/hakios.camera.h,
++ * APSL), for the front camera: made by `sysctl kern.notefe_cam=7` (root). The first open powers the sensor in the
++ * binned mode (1304 x 980, ~30 a second; nc_o_tp gives the test pattern), DMA0's eight frame pointers over a ring of
++ * four 2.5 MB slots from 0xd0800000; the last close puts everything down as found. read() waits (at most a second) for
++ * CSIS2's frame counter to move, then hands the frame just finished (the pointer before DMA0's active one) as a struct
++ * hakios_camera_frame and MIPI RAW10 (four pixels in five bytes, packed here from the DMA's 16 bits a pixel), GRBG,
++ * black 64. Exposure: every third frame the middle's mean is aimed at 18 % (as stage 5), unless a write() of
++ * HAKIOS_CAMERA_EXPOSURE set it in the last two seconds. Other commands are read and ignored (one camera, no motor).
++ */
++#include <miscfs/devfs/devfs.h>
++#include <sys/conf.h>
++#include <sys/uio.h>
++#define NC_SLOT         0x280000u
++#define NC_SW           1304u
++#define NC_SH           980u
++#define NC_STRIDE       (NC_SW * 5 / 4)
++struct nc_cam_frame {
++	char magic[8];
++	uint32_t header_bytes, width, height, stride, format, bayer, black;
++	uint64_t sequence, time;
++	uint32_t exposure_lines, line_ns, gain, gain_unity, gain_max, frame_lines, frame_lines_min, frame_lines_max, margin;
++	uint32_t sensor, focus, reserved[5];
++};
++struct nc_cam_cmd {
++	uint32_t command, bytes, a, b, c, d;
++};
++static int nc_opens;
++static bool nc_streaming;
++static uint32_t nc_last_frm, nc_exp = 1020, nc_gain = 0x20, nc_reads, nc_torn;
++static uint16_t *nc_copy;               /* 0457: the finished slot copied out at once (reading the uncached ring pixel by pixel
++                                         * took 0.3-0.45 s, and the ring wraps every ~133 ms) */
++static uint64_t nc_seq, nc_user_exp_until;
++static uint32_t nc_sensor_id = 2;       /* 0463: the number the frames carry: whatever HAKIOS_CAMERA_SENSOR asked for (one camera
++                                         * here, so the back and the front streams both get its frames, as on the S9) */
++static struct {
++	vm_offset_t top, csis, phy, pmu, mmu, cam1, pins;
++	uint8_t l5, l6, l7, l13;
++	uint32_t div, mux, mmu_ctrl, iso, phyc, rx_mux[4], rx_gate[4];
++} nc_s;
++
++static bool
++nc_stream_maps(void)
++{
++	if (!nc_s.top) {
++		nc_s.top = ml_io_map(0x10570000u, 0x1000);
++		nc_s.csis = ml_io_map(0x14100000u, 0x2000);
++		nc_s.phy = ml_io_map(0x145f1000u, 0x1000);
++		nc_s.pmu = ml_io_map(0x105c0000u, 0x1000);
++		nc_s.mmu = ml_io_map(0x141e0000u, 0x1000);
++		nc_s.cam1 = ml_io_map(0x145d0000u, 0x1000);
++		nc_s.pins = ml_io_map(0x136d0000u, 0x1000);
++	}
++	if (!nc_i2c) {
++		nc_i2c = ml_io_map(0x13680000u, 0x1000);
++	}
++	if (!nc_frame) {
++		nc_frame = notefe_physmap(NC_BUF, NC_MAP_LEN);
++	}
++	return nc_s.top && nc_s.csis && nc_s.phy && nc_s.pmu && nc_s.mmu && nc_s.cam1 && nc_s.pins && nc_i2c && nc_frame;
++}
++
++static void
++nc_set_exposure(uint32_t lines, uint32_t gain)
++{
++	nc_exp = MIN(MAX(lines, 4), 2036);
++	nc_gain = MIN(MAX(gain, 0x20), 0x200);
++	nc_sensor_write(0x35, 0x0104, 1, 8);
++	nc_sensor_write(0x35, 0x0202, (uint16_t)nc_exp, 16);
++	nc_sensor_write(0x35, 0x0204, (uint16_t)nc_gain, 16);
++	nc_sensor_write(0x35, 0x0104, 0, 8);
++}
++
++static void nc_stream_down(void);
++
++static int
++nc_stream_up(void)
++{
++	if (!nc_stream_maps()) {
++		printf("NOTEFE CAM: stream: map failed\n");
++		return ENXIO;
++	}
++	vm_offset_t pins = nc_s.pins;
++	nc_pins = pins;
++	NC_BANK = 0x140; NC_SDA = 2; NC_SCL = 3;
++	uint32_t con = notefe_rd(pins, 0x40);
++	if (((con >> 16) & 0xf) != 2 || ((con >> 20) & 0xf) != 2) {
++		nc_pin(pins, 0x40, 4, 2, -1, -1);
++		nc_pin(pins, 0x40, 5, 2, -1, -1);
++	}
++	nc_bus_init();
++	if (!nc_read(0x59, 0x22, &nc_s.l5, 1) || !nc_read(0x59, 0x23, &nc_s.l6, 1) || !nc_read(0x59, 0x24, &nc_s.l7, 1) ||
++	    !nc_read(0x59, 0x2a, &nc_s.l13, 1)) {
++		printf("NOTEFE CAM: stream: the S2MPB02 does not answer\n");
++		return EIO;
++	}
++	nc_pin(pins, 0x120, 1, 1, -1, 0);
++	nc_pin(pins, 0x100, 4, 1, -1, 0);
++	nc_line(NC_SDA, 1);
++	nc_line(NC_SCL, 1);
++	nc_pmic_write(0x2a, 0x80 | 0x5c);
++	nc_pmic_write(0x23, 0x80 | 0x30);
++	nc_pmic_write(0x22, 0x80 | 0x30);
++	nc_pmic_write(0x24, 0x80 | 0x30);
++	delay(1000);
++	nc_pin(pins, 0x100, 4, 1, -1, 1);
++	delay(40);
++	nc_s.div = notefe_rd(nc_s.top, 0xb24);
++	nc_s.mux = notefe_rd(nc_s.top, 0xb20);
++	notefe_wr(nc_s.top, 0xb20, nc_s.mux & ~(7u << 12));
++	delay(100);
++	notefe_wr(nc_s.top, 0xb24, nc_s.div & ~0xffu);
++	nc_pin(pins, 0x180, 2, 2, -1, -1);
++	delay(10000);
++	nc_streaming = true;            /* from here nc_stream_down() undoes everything */
++	uint16_t id = nc_sensor_rd16(0x0000);
++	if (id != 0x4e60) {
++		printf("NOTEFE CAM: stream: model ID %#x, not the 4E6\n", id);
++		nc_stream_down();
++		return EIO;
++	}
++	nc_sensor_write(0x35, 0x0100, 0, 8);
++	unsigned bad = 0;
++	for (unsigned i = 0; i < sizeof(nc_4e6_mode) / sizeof(nc_4e6_mode[0]); i++) {
++		uint16_t v = nc_4e6_mode[i].reg == 0x0306 ? (uint16_t)nc_o_pll : nc_4e6_mode[i].val;
++		bad += !nc_sensor_write(0x35, nc_4e6_mode[i].reg, v, nc_4e6_mode[i].bits);
++	}
++	bad += !nc_sensor_write(0x35, 0x0900, 0x01, 8);
++	bad += !nc_sensor_write(0x35, 0x0901, 0x22, 8);
++	bad += !nc_sensor_write(0x35, 0x034c, NC_SW, 16);
++	bad += !nc_sensor_write(0x35, 0x034e, NC_SH, 16);
++	if (nc_o_tp) {
++		nc_sensor_write(0x35, 0x0600, (uint16_t)nc_o_tp, 16);
++	}
++	nc_set_exposure(nc_exp, nc_gain);
++	nc_w = NC_SW;
++	nc_h = NC_SH;
++	nc_s.mmu_ctrl = notefe_rd(nc_s.mmu, 0);
++	nc_s.iso = notefe_rd(nc_s.pmu, 0x714);
++	nc_s.phyc = notefe_rd(nc_s.phy, 0x50);
++	notefe_wr(nc_s.mmu, 0, 0);
++	notefe_wr(nc_s.pmu, 0x714, nc_s.iso | 1);
++	notefe_wr(nc_s.phy, 0x50, nc_s.phyc & ~2u);
++	notefe_wr(nc_s.phy, 0x50, nc_s.phyc | 2u);
++	for (unsigned n = 0; n < 4; n++) {
++		nc_s.rx_mux[n] = notefe_rd(nc_s.cam1, 0x22c + 4 * n);
++		nc_s.rx_gate[n] = notefe_rd(nc_s.cam1, 0x850 + 4 * n);
++		notefe_wr(nc_s.cam1, 0x22c + 4 * n, nc_s.rx_mux[n] | (1u << 12));
++		notefe_wr(nc_s.cam1, 0x850 + 4 * n, nc_s.rx_gate[n] | 1u);
++	}
++	nc_csis_setup(nc_s.csis, nc_o_settle);
++	for (unsigned k = 0; k < 8; k++) {
++		notefe_wr(nc_s.csis, 0x1010 + 4 * k, NC_BUF + (k & 3) * NC_SLOT);
++	}
++	nc_last_frm = notefe_rd(nc_s.csis, 0x100);
++	nc_seq = 0;
++	nc_reads = 0;
++	nc_torn = 0;
++	nc_sensor_write(0x35, 0x0100, 1, 8);
++	printf("NOTEFE CAM: stream: up, %u x %u binned, test pattern %u, %u writes not acknowledged\n", NC_SW, NC_SH, nc_o_tp, bad);
++	return 0;
++}
++
++static void
++nc_stream_down(void)
++{
++	if (!nc_streaming) {
++		return;
++	}
++	vm_offset_t pins = nc_s.pins, csis = nc_s.csis;
++	nc_sensor_write(0x35, 0x0100, 0, 8);
++	nc_sensor_write(0x35, 0x0600, 0, 16);
++	delay(50000);
++	if (nc_s.cam1 && notefe_rd(nc_s.cam1, 0x22c) != nc_s.rx_mux[0]) {     /* the receiver was set up */
++		notefe_wr(csis, 0x1000, notefe_rd(csis, 0x1000) | 1u);
++		notefe_wr(csis, 0x4, notefe_rd(csis, 0x4) & ~1u);
++		notefe_wr(csis, 0x24, notefe_rd(csis, 0x24) & ~1u);
++		notefe_wr(csis, 0x4, notefe_rd(csis, 0x4) | 2u);
++		delay(100);
++		for (unsigned n = 0; n < 4; n++) {
++			notefe_wr(nc_s.cam1, 0x22c + 4 * n, nc_s.rx_mux[n]);
++			notefe_wr(nc_s.cam1, 0x850 + 4 * n, nc_s.rx_gate[n]);
++		}
++		notefe_wr(nc_s.phy, 0x50, nc_s.phyc & ~2u);
++		notefe_wr(nc_s.phy, 0x50, nc_s.phyc);
++		notefe_wr(nc_s.pmu, 0x714, nc_s.iso);
++		notefe_wr(nc_s.mmu, 0, nc_s.mmu_ctrl);
++	}
++	nc_pin(pins, 0x180, 2, 0, -1, -1);
++	notefe_wr(nc_s.top, 0xb24, nc_s.div);
++	notefe_wr(nc_s.top, 0xb20, nc_s.mux);
++	nc_pin(pins, 0x100, 4, 1, -1, 0);
++	nc_pin(pins, 0x120, 1, 1, -1, 0);
++	nc_pmic_write(0x24, nc_s.l7 & 0x7f);
++	nc_pmic_write(0x22, nc_s.l5 & 0x7f);
++	delay(2000);
++	nc_pmic_write(0x2a, nc_s.l13 & 0x7f);
++	delay(2000);
++	nc_pmic_write(0x23, nc_s.l6 & 0x7f);
++	nc_pin(pins, 0x140, NC_SDA, 0, -1, -1);
++	nc_pin(pins, 0x140, NC_SCL, 0, -1, -1);
++	nc_streaming = false;
++	printf("NOTEFE CAM: stream: down after %llu frames read (%u overwritten while copied), as found (SysMMU %#x)\n", nc_seq,
++	    nc_torn, notefe_rd(nc_s.mmu, 0));
++}
++
++static int
++nc_dev_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	int error = 0;
++	if (nc_opens++ == 0) {
++		error = nc_stream_up();
++		if (error) {
++			nc_opens = 0;
++		}
++	}
++	return error;
++}
++
++static int
++nc_dev_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (nc_opens > 0 && --nc_opens == 0) {
++		nc_stream_down();
++	}
++	return 0;
++}
++
++static int
++nc_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	if (!nc_streaming) {
++		return EIO;
++	}
++	vm_offset_t csis = nc_s.csis;
++	uint32_t f = nc_last_frm;
++	for (unsigned i = 0; i < 500 && f == nc_last_frm; i++) {
++		ns_sleep_ms(2);
++		f = notefe_rd(csis, 0x100);
++	}
++	if (f == nc_last_frm) {
++		return ETIMEDOUT;
++	}
++	nc_last_frm = f;
++	nc_seq++;
++	uint32_t act = (notefe_rd(csis, 0x1030) >> 2) & 7, slot = ((act + 7) & 7) & 3;
++	if (!nc_copy) {
++		nc_copy = kalloc_data(NC_SW * NC_SH * 2, Z_WAITOK);
++		if (!nc_copy) {
++			return ENOMEM;
++		}
++	}
++	/*
++	 * 0467: from a cacheable mapping of the ring, after cleaning and invalidating the slot's lines (the DMA wrote it),
++	 * and packed from there: the copy out of the write-combined mapping (2.5 MB, uncached reads) and the copy itself
++	 * took most of a read's ~45 ms (cam-bin2, 13.9 fps).
++	 */
++	vm_offset_t src0;
++	if (!nc_frame_c) {
++		nc_frame_c = notefe_physmap_cached(NC_BUF, NC_MAP_LEN);
++	}
++	if (nc_frame_c) {
++		src0 = nc_frame_c + slot * NC_SLOT;
++		flush_dcache(src0, NC_SW * NC_SH * 2, 0);
++	} else {
++		bcopy((const void *)(nc_frame + slot * NC_SLOT), nc_copy, NC_SW * NC_SH * 2);
++		src0 = (vm_offset_t)nc_copy;
++	}
++	uint32_t after = notefe_rd(csis, 0x100);
++	if (after - f >= 3) {
++		nc_torn++;
++	}
++	struct nc_cam_frame h = { .magic = "RWFRAME", .header_bytes = sizeof(h), .width = NC_SW, .height = NC_SH,
++		                  .stride = NC_STRIDE, .format = 1, .bayer = 1, .black = 64, .sequence = nc_seq,
++		                  .time = mach_absolute_time(), .exposure_lines = nc_exp, .line_ns = 16340, .gain = nc_gain,
++		                  .gain_unity = 0x20, .gain_max = 0x200, .frame_lines = 2040, .frame_lines_min = 2040,
++		                  .frame_lines_max = 2040, .margin = 4, .sensor = nc_sensor_id, .focus = 0xffffffffu,
++		                  .reserved = { slot, act, f, 0, 0 } };      /* 0457: the slot read, DMA0's active pointer, FRM_CNT */
++	memcpy(h.magic, "RWFRAME1", 8);
++	int error = uiomove((caddr_t)&h, (int)MIN(sizeof(h), (size_t)uio_resid(uio)), uio);
++	static uint8_t line[NC_STRIDE];
++	for (uint32_t y = 0; !error && y < NC_SH && uio_resid(uio) > 0; y++) {
++		const uint16_t *src = (const uint16_t *)(src0 + y * NC_SW * 2);
++		for (uint32_t x = 0, o = 0; x < NC_SW; x += 4, o += 5) {
++			uint16_t a = src[x] & 0x3ff, b = src[x + 1] & 0x3ff, c = src[x + 2] & 0x3ff, d = src[x + 3] & 0x3ff;
++			line[o] = (uint8_t)(a >> 2);
++			line[o + 1] = (uint8_t)(b >> 2);
++			line[o + 2] = (uint8_t)(c >> 2);
++			line[o + 3] = (uint8_t)(d >> 2);
++			line[o + 4] = (uint8_t)((a & 3) | (b & 3) << 2 | (c & 3) << 4 | (d & 3) << 6);
++		}
++		error = uiomove((caddr_t)line, (int)MIN((size_t)NC_STRIDE, (size_t)uio_resid(uio)), uio);
++	}
++	/* exposure, every third frame, unless the reader set it lately */
++	if (!nc_o_tp && ++nc_reads % 3 == 0 && mach_absolute_time() > nc_user_exp_until) {
++		uint64_t sum = 0;
++		volatile uint16_t *px = (volatile uint16_t *)(src0 + (NC_SH / 2 - 64) * NC_SW * 2);
++		for (uint32_t i = 0; i < 128 * NC_SW; i += 16) {
++			sum += px[i] & 0x3ff;
++		}
++		uint32_t mean = (uint32_t)(sum / (128 * NC_SW / 16)), above = mean > 64 ? mean - 64 : 0, want = 172;
++		if (above < want * 8 / 10 || above > want * 12 / 10) {
++			uint32_t fct = above ? (want * 256) / above : 256 * 4;
++			fct = MIN(MAX(fct, 128), 512);                 /* half to twice a step */
++			uint64_t total = (uint64_t)nc_exp * nc_gain * fct / 256;
++			uint32_t lines = (uint32_t)MIN(MAX(total / 0x20, 4), 2036);
++			nc_set_exposure(lines, (uint32_t)(total / lines));
++		}
++	}
++	return error;
++}
++
++static int
++nc_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	while (uio_resid(uio) >= (user_ssize_t)sizeof(struct nc_cam_cmd)) {
++		struct nc_cam_cmd c;
++		int error = uiomove((caddr_t)&c, sizeof(c), uio);
++		if (error) {
++			return error;
++		}
++		if (c.command == 3) {                          /* HAKIOS_CAMERA_SENSOR: taken, the frames carry it */
++			nc_sensor_id = c.a;
++		}
++		if (c.command == 1 && nc_streaming) {           /* HAKIOS_CAMERA_EXPOSURE */
++			nc_set_exposure(c.a, c.b);
++			clock_interval_to_deadline(2, NSEC_PER_SEC, &nc_user_exp_until);
++		}
++		uint8_t skipbuf[256];
++		for (uint32_t left = c.bytes; left && uio_resid(uio) > 0;) {
++			uint32_t n = MIN(left, (uint32_t)sizeof(skipbuf));
++			error = uiomove((caddr_t)skipbuf, (int)n, uio);
++			if (error) {
++				return error;
++			}
++			left -= n;
++		}
++	}
++	return 0;
++}
++
++static const struct cdevsw nc_cdevsw = {
++	.d_open = nc_dev_open, .d_close = nc_dev_close, .d_read = nc_dev_read, .d_write = nc_dev_write,
++	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select,
++	.d_mmap = eno_mmap, .d_strategy = eno_strat, .d_type = 0
++};
++
++static void
++nc_dev_make(void)
++{
++	static bool made;
++	if (made) {
++		return;
++	}
++	int major = cdevsw_add(-1, &nc_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-camera") == NULL) {
++		printf("NOTEFE CAM: no /dev/hakios-camera\n");
++		return;
++	}
++	made = true;
++	printf("NOTEFE CAM: /dev/hakios-camera made (major %d)\n", major);
++}
++
++static int
++notefe_cam_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int value = notefe_cam_last;
++	int error = sysctl_handle_int(oidp, &value, 0, req);
++	if (error || req->newptr == USER_ADDR_NULL) {
++		return error;
++	}
++	if (!kauth_cred_issuser(kauth_cred_get())) {
++		return EPERM;
++	}
++	if (value < 1 || value > 7) {
++		return EINVAL;
++	}
++	notefe_cam_last = value;
++	notefe_cam_probe(value);
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, notefe_cam, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, notefe_cam_sysctl, "I", "Note FE: camera (1 read only, 2 + the S2MPB02 PMIC read, 3 + front sensor ID, 4 CSIS2 look, 5 one frame, 6 + settle sweep, 7 /dev/hakios-camera)");
++
++#endif /* ARM64_BOARD_CONFIG_HEROLTE */
+diff --git a/iokit/Kernel/arm/SweetSurface.cpp b/iokit/Kernel/arm/SweetSurface.cpp
+index e4ef5a9..6acbb88 100644
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1088,3 +1088,42 @@ IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 in
+ 	return &sweet_surface_traps[index];
+ }
+ #endif /* SWEET */
++
++#if defined(ARM64_BOARD_CONFIG_HEROLTE)
++/* (0444) Mappings for the camera's frames, outside the kernel's memory (bsd/dev/herolte_cam.c). */
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOLib.h>
++extern "C" vm_offset_t notefe_physmap_cached(uint64_t pa, uint64_t len);
++extern "C" vm_offset_t
++notefe_physmap_cached(uint64_t pa, uint64_t len)
++{
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)pa, (IOByteCount)len,
++	    kIODirectionInOut);
++	if (!md) {
++		return 0;
++	}
++	IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapDefaultCache);
++	if (!map) {
++		md->release();
++		return 0;
++	}
++	return (vm_offset_t)map->getVirtualAddress();
++}
++
++extern "C" vm_offset_t notefe_physmap(uint64_t pa, uint64_t len);
++extern "C" vm_offset_t
++notefe_physmap(uint64_t pa, uint64_t len)
++{
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)pa, (IOByteCount)len,
++	    kIODirectionInOut);
++	if (!md) {
++		return 0;
++	}
++	IOMemoryMap *map = md->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
++	if (!map) {
++		md->release();
++		return 0;
++	}
++	return (vm_offset_t)map->getVirtualAddress();
++}
++#endif
