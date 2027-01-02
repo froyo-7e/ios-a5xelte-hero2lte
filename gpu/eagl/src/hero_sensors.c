@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// (0439) The S7's accelerometer, proximity and light sensors into iOS, from backboardd. The kernel reads the sensor
+// (0439, 0441) The S7's accelerometer, gyroscope, proximity and light sensors into iOS, from backboardd. The kernel reads the sensor
 // hub (herolte_shub.c, boot-arg shub=6) into /dev/hakios-sensors; here they become HID events of built-in services,
 // and the orientation is worked out from the accelerometer and given to CMDeviceOrientationManager.
 // Adapted from userland/src/inject.c of github.com/danstronics/ios-s9plus-exynos (MIT, Copyright (c) 2025-2026 the
@@ -53,6 +53,7 @@ static Boolean (*Dispatch)(ServiceRef, EventRef);
 static void (*SetInteger)(EventRef, uint32_t, CFIndex);
 static void (*SetFloat)(EventRef, uint32_t, double);
 static EventRef (*AccelerometerEvent)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
+static EventRef (*GyroEvent)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
 static EventRef (*LightEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
 static EventRef (*ProximityEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
 
@@ -267,6 +268,7 @@ static bool resolve(void) {
         { &SetInteger, "IOHIDEventSetIntegerValue" },
         { &SetFloat, "IOHIDEventSetFloatValue" },
         { &AccelerometerEvent, "IOHIDEventCreateAccelerometerEvent" },
+        { &GyroEvent, "IOHIDEventCreateGyroEvent" },
         { &LightEvent, "IOHIDEventCreateAmbientLightSensorEvent" },
         { &ProximityEvent, "IOHIDEventCreateProximtyEvent" },  // Apple's spelling
     };
@@ -296,6 +298,7 @@ static void *sensors_thread(void *arg) {
     }
     if (!light || !light->ref) return NULL;
     struct service *accel = make_service(client, "hero accelerometer", 0x03, false);
+    struct service *gyro = make_service(client, "hero gyroscope", 0x09, false);
     struct service *proximity = make_service(client, "hero proximity sensor", 0x08, true);
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
@@ -326,6 +329,11 @@ static void *sensors_thread(void *arg) {
             double x = -s.v[0] * k, y = -s.v[1] * k, z = -s.v[2] * k;  // Android's sign to iOS's
             orientation_from(x, y, z, now_us);
             send(accel, AccelerometerEvent(NULL, s.time, x, y, z, 0));
+        } else if (s.type == 2) {
+            // rad/s. The same axes and signs as Android. The counts' size is inferred by the S9 port from a phone at
+            // rest (1/16400 of a degree/s each) and not checked by a turn of any phone: turn this one 90 degrees.
+            double k = 1.0 / 16400 * 3.14159265358979323846 / 180;
+            send(gyro, GyroEvent(NULL, s.time, s.v[0] * k, s.v[1] * k, s.v[2] * k, 0));
         } else if (s.type == 6 && (s.v[0] != 0) != near) {
             near = s.v[0] != 0;
             say("herosensors: proximity %s", near ? "near" : "far");

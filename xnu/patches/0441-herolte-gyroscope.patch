@@ -1,0 +1,37 @@
+herolte: gyroscope into /dev/hakios-sensors, accelerometer and gyroscope at 50 Hz (untested)
+
+diff --git a/bsd/dev/herolte_shub.c b/bsd/dev/herolte_shub.c
+index 5ae0703..32cd722 100644
+--- a/bsd/dev/herolte_shub.c
++++ b/bsd/dev/herolte_shub.c
+@@ -490,7 +490,7 @@ send_packet(uint16_t flags, const uint8_t *payload, uint16_t size, bool reliable
+ 
+ struct hero_sensor_sample {             /* struct hakios_sensor_sample */
+ 	uint64_t time, hub_ns;
+-	uint32_t type;                  /* 1 accelerometer, 5 light, 6 proximity */
++	uint32_t type;                  /* 1 accelerometer, 2 gyroscope, 5 light, 6 proximity */
+ 	int32_t scale;                  /* accelerometer: its range in g */
+ 	int32_t v[4];
+ };
+@@ -517,6 +517,11 @@ post_sample(const struct shub_sample *s)
+ 		for (int i = 0; i < 3; i++) {
+ 			o.v[i] = (int16_t)shub_le16(d + 2 * i);
+ 		}
++	} else if (s->sensor == SSP_GYRO && s->size >= 12) {
++		o.type = 2;             /* (0441) the gyroscope, in the hub's own counts */
++		for (int i = 0; i < 3; i++) {
++			o.v[i] = (int32_t)shub_le32(d + 4 * i);
++		}
+ 	} else if (s->sensor == SSP_LIGHT && s->size >= 4) {
+ 		o.type = 5;
+ 		o.v[0] = (int32_t)shub_le32(d);
+@@ -1019,7 +1024,8 @@ run(void)
+ 		if (!(ssp.found & (1ull << want[i]))) {
+ 			continue;
+ 		}
+-		shub_put32(b + 1, 200);         /* every 200 ms, no batching */
++		/* (0441) ms between samples, no batching: the motion sensors at 50 Hz, as games want them */
++		shub_put32(b + 1, want[i] == SSP_ACCEL || want[i] == SSP_GYRO ? 20 : 200);
+ 		printf("HEROLTE SHUB: 6: sensor %u on: %s\n", want[i],
+ 		    ssp_cmd(SSP_SENSOR_ADD, SSP_AP2HUB_WRITE, b, sizeof(b)) ? "taken" : "NOT taken");
+ 	}
